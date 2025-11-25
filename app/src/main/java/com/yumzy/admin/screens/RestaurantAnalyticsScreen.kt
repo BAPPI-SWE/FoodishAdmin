@@ -32,15 +32,27 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.*
 
-// Data classes for order analytics
-data class ItemOrderStats(
+// Data classes for restaurant analytics
+data class RestaurantItemStats(
     val itemName: String,
+    val totalQuantity: Int,
+    val totalRevenue: Double,
     val pendingCount: Int,
     val acceptedCount: Int,
     val deliveredCount: Int
 )
 
-data class MiniRestaurantOrder(
+data class RestaurantOrderSummary(
+    val totalOrders: Int,
+    val totalItems: Int,
+    val totalRevenue: Double,
+    val pendingOrders: Int,
+    val acceptedOrders: Int,
+    val deliveredOrders: Int
+)
+
+data class RestaurantOrder(
+    val id: String = "",
     val items: List<Map<String, Any>> = emptyList(),
     val orderStatus: String = "",
     val createdAt: Timestamp = Timestamp.now()
@@ -53,7 +65,8 @@ fun RestaurantAnalyticsScreen(
     miniResName: String,
     navController: NavController
 ) {
-    var itemStats by remember { mutableStateOf<List<ItemOrderStats>>(emptyList()) }
+    var itemStats by remember { mutableStateOf<List<RestaurantItemStats>>(emptyList()) }
+    var orderSummary by remember { mutableStateOf(RestaurantOrderSummary(0, 0, 0.0, 0, 0, 0)) }
     var isLoading by remember { mutableStateOf(true) }
     var selectedDate by remember { mutableStateOf<LocalDate?>(null) }
     var startTime by remember { mutableStateOf<Pair<Int, Int>?>(null) }
@@ -65,31 +78,21 @@ fun RestaurantAnalyticsScreen(
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    fun fetchOrderStats() {
+    fun fetchRestaurantAnalytics() {
         isLoading = true
         coroutineScope.launch {
             try {
                 val db = Firebase.firestore
-                var query = db.collection("orders")
-                    .whereEqualTo("restaurantId", "yumzy_store")
 
-                // Apply date filter
-                if (selectedDate != null) {
-                    val zoneId = ZoneId.systemDefault()
-                    val startOfDay = selectedDate!!.atStartOfDay(zoneId).toInstant().toEpochMilli()
-                    val endOfDay = selectedDate!!.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli()
-                    val startTimestamp = Timestamp(startOfDay / 1000, 0)
-                    val endTimestamp = Timestamp(endOfDay / 1000, 0)
-
-                    query = query
-                        .whereGreaterThanOrEqualTo("createdAt", startTimestamp)
-                        .whereLessThan("createdAt", endTimestamp)
-                }
-
-                val snapshot = query.get().await()
-                val orders = snapshot.documents.mapNotNull { doc ->
+                // Fetch all orders with valid statuses
+                val snapshot = db.collection("orders")
+                    .whereIn("orderStatus", listOf("Pending", "Accepted", "Preparing", "On the way", "Delivered"))
+                    .get()
+                    .await()
+                val allOrders = snapshot.documents.mapNotNull { doc ->
                     try {
-                        MiniRestaurantOrder(
+                        RestaurantOrder(
+                            id = doc.id,
                             items = doc.get("items") as? List<Map<String, Any>> ?: emptyList(),
                             orderStatus = doc.getString("orderStatus") ?: "",
                             createdAt = doc.getTimestamp("createdAt") ?: Timestamp.now()
@@ -99,10 +102,23 @@ fun RestaurantAnalyticsScreen(
                     }
                 }
 
-                // Filter orders by time and status
-                val filteredOrders = orders.filter { order ->
-                    // Time filter
-                    val timeMatch = if (startTime != null || endTime != null) {
+                // Apply date filter
+                val dateFilteredOrders = if (selectedDate != null) {
+                    val zoneId = ZoneId.systemDefault()
+                    val startOfDay = selectedDate!!.atStartOfDay(zoneId).toInstant().toEpochMilli()
+                    val endOfDay = selectedDate!!.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli()
+
+                    allOrders.filter { order ->
+                        val orderTime = order.createdAt.toDate().time
+                        orderTime >= startOfDay && orderTime < endOfDay
+                    }
+                } else {
+                    allOrders
+                }
+
+                // Apply time filter
+                val timeFilteredOrders = dateFilteredOrders.filter { order ->
+                    if (startTime != null || endTime != null) {
                         val orderDateTime = order.createdAt.toDate()
                         val calendar = Calendar.getInstance().apply { time = orderDateTime }
                         val orderHour = calendar.get(Calendar.HOUR_OF_DAY)
@@ -114,62 +130,88 @@ fun RestaurantAnalyticsScreen(
 
                         orderTimeInMinutes >= startTimeInMinutes && orderTimeInMinutes <= endTimeInMinutes
                     } else true
-
-                    // Status filter
-                    val statusMatch = selectedStatus == null || order.orderStatus == selectedStatus
-
-                    timeMatch && statusMatch
                 }
 
-                // Count items by status
-                val itemCountMap = mutableMapOf<String, MutableMap<String, Int>>()
+                // Filter orders that contain items from this restaurant
+                val restaurantOrders = timeFilteredOrders.filter { order ->
+                    order.items.any { item ->
+                        val itemMiniResName = item["miniResName"] as? String ?: ""
+                        itemMiniResName.equals(miniResName, ignoreCase = true)
+                    }
+                }
 
-                filteredOrders.forEach { order ->
-                    order.items.forEach { itemMap ->
-                        val itemName = itemMap["itemName"] as? String
-                            ?: itemMap["name"] as? String
-                            ?: "Unknown Item"
+                // Apply status filter
+                val statusFilteredOrders = if (selectedStatus != null) {
+                    restaurantOrders.filter { it.orderStatus == selectedStatus }
+                } else {
+                    restaurantOrders
+                }
 
-                        // --- FIX: Check the miniResName directly on the item ---
-                        // This is far more reliable than matching by name.
-                        val itemMiniResName = itemMap["miniResName"] as? String ?: ""
-                        if (itemMiniResName == miniResName) {
-                            val quantity = (itemMap["quantity"] as? Number)?.toInt() ?: 0
+                // Calculate item statistics
+                val itemStatsMap = mutableMapOf<String, MutableMap<String, Any>>()
 
-                            if (!itemCountMap.containsKey(itemName)) {
-                                itemCountMap[itemName] = mutableMapOf(
-                                    "Pending" to 0,
-                                    "Accepted" to 0,
-                                    "Preparing" to 0,
-                                    "On the way" to 0,
-                                    "Delivered" to 0
+                statusFilteredOrders.forEach { order ->
+                    order.items.forEach { item ->
+                        val itemMiniResName = item["miniResName"] as? String ?: ""
+
+                        if (itemMiniResName.equals(miniResName, ignoreCase = true)) {
+                            val itemName = item["itemName"] as? String ?: "Unknown Item"
+                            val quantity = (item["quantity"] as? Number)?.toInt() ?: 0
+                            val price = (item["price"] as? Number)?.toDouble() ?: 0.0
+                            val itemTotal = price * quantity
+
+                            if (!itemStatsMap.containsKey(itemName)) {
+                                itemStatsMap[itemName] = mutableMapOf(
+                                    "totalQuantity" to 0,
+                                    "totalRevenue" to 0.0,
+                                    "pendingCount" to 0,
+                                    "acceptedCount" to 0,
+                                    "deliveredCount" to 0
                                 )
                             }
 
-                            val status = order.orderStatus
-                            when (status) {
-                                "Pending" -> itemCountMap[itemName]!!["Pending"] =
-                                    itemCountMap[itemName]!!["Pending"]!! + quantity
-                                "Delivered" -> itemCountMap[itemName]!!["Delivered"] =
-                                    itemCountMap[itemName]!!["Delivered"]!! + quantity
+                            val stats = itemStatsMap[itemName]!!
+                            stats["totalQuantity"] = (stats["totalQuantity"] as Int) + quantity
+                            stats["totalRevenue"] = (stats["totalRevenue"] as Double) + itemTotal
+
+                            when (order.orderStatus) {
+                                "Pending" -> stats["pendingCount"] = (stats["pendingCount"] as Int) + quantity
+                                "Delivered" -> stats["deliveredCount"] = (stats["deliveredCount"] as Int) + quantity
                                 "Accepted", "Preparing", "On the way" ->
-                                    itemCountMap[itemName]!!["Accepted"] =
-                                        itemCountMap[itemName]!!["Accepted"]!! + quantity
+                                    stats["acceptedCount"] = (stats["acceptedCount"] as Int) + quantity
                             }
                         }
                     }
                 }
 
-                itemStats = itemCountMap.map { (itemName, counts) ->
-                    ItemOrderStats(
+                itemStats = itemStatsMap.map { (itemName, stats) ->
+                    RestaurantItemStats(
                         itemName = itemName,
-                        pendingCount = counts["Pending"] ?: 0,
-                        acceptedCount = (counts["Accepted"] ?: 0) +
-                                (counts["Preparing"] ?: 0) +
-                                (counts["On the way"] ?: 0),
-                        deliveredCount = counts["Delivered"] ?: 0
+                        totalQuantity = stats["totalQuantity"] as Int,
+                        totalRevenue = stats["totalRevenue"] as Double,
+                        pendingCount = stats["pendingCount"] as Int,
+                        acceptedCount = stats["acceptedCount"] as Int,
+                        deliveredCount = stats["deliveredCount"] as Int
                     )
-                }.sortedByDescending { it.pendingCount + it.acceptedCount + it.deliveredCount }
+                }.sortedByDescending { it.totalRevenue }
+
+                // Calculate order summary
+                val totalItems = itemStats.sumOf { it.totalQuantity }
+                val totalRevenue = itemStats.sumOf { it.totalRevenue }
+                val pendingOrders = statusFilteredOrders.count { it.orderStatus == "Pending" }
+                val acceptedOrders = statusFilteredOrders.count {
+                    it.orderStatus in listOf("Accepted", "Preparing", "On the way")
+                }
+                val deliveredOrders = statusFilteredOrders.count { it.orderStatus == "Delivered" }
+
+                orderSummary = RestaurantOrderSummary(
+                    totalOrders = statusFilteredOrders.size,
+                    totalItems = totalItems,
+                    totalRevenue = totalRevenue,
+                    pendingOrders = pendingOrders,
+                    acceptedOrders = acceptedOrders,
+                    deliveredOrders = deliveredOrders
+                )
 
             } catch (e: Exception) {
                 Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
@@ -180,13 +222,8 @@ fun RestaurantAnalyticsScreen(
     }
 
     LaunchedEffect(selectedDate, startTime, endTime, selectedStatus) {
-        fetchOrderStats()
+        fetchRestaurantAnalytics()
     }
-
-    val totalPending = itemStats.sumOf { it.pendingCount }
-    val totalAccepted = itemStats.sumOf { it.acceptedCount }
-    val totalDelivered = itemStats.sumOf { it.deliveredCount }
-    val totalItemsSold = totalPending + totalAccepted + totalDelivered
 
     Scaffold(
         topBar = {
@@ -195,7 +232,7 @@ fun RestaurantAnalyticsScreen(
                     Column {
                         Text(miniResName)
                         Text(
-                            "Order Analytics",
+                            "Restaurant Analytics",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
                         )
@@ -227,7 +264,7 @@ fun RestaurantAnalyticsScreen(
                     fontWeight = FontWeight.SemiBold
                 )
 
-                // Date Filter Button
+                // Date Filter
                 OutlinedButton(
                     onClick = { showDatePicker = true },
                     modifier = Modifier.fillMaxWidth()
@@ -318,20 +355,7 @@ fun RestaurantAnalyticsScreen(
             HorizontalDivider()
 
             // Summary Stats
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(16.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly
-                ) {
-                    AnalyticsStatBadge("Total Items", totalItemsSold, Color.Gray)
-                    AnalyticsStatBadge("Pending", totalPending, Color(0xFFFF9800))
-                    AnalyticsStatBadge("Accepted", totalAccepted, Color(0xFF2196F3))
-                    AnalyticsStatBadge("Delivered", totalDelivered, Color(0xFF4CAF50))
-                }
-            }
+            RestaurantSummaryCard(orderSummary = orderSummary)
 
             HorizontalDivider()
 
@@ -357,7 +381,7 @@ fun RestaurantAnalyticsScreen(
                         )
                         Spacer(Modifier.height(16.dp))
                         Text(
-                            "No matching orders found",
+                            "No orders found for this restaurant",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                         )
@@ -371,21 +395,21 @@ fun RestaurantAnalyticsScreen(
                 ) {
                     item {
                         Text(
-                            "Item Breakdown (${itemStats.size})",
+                            "Item Breakdown (${itemStats.size} items)",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )
                         Spacer(Modifier.height(4.dp))
                     }
                     items(itemStats) { stat ->
-                        AnalyticsItemStatsCard(stat)
+                        RestaurantItemCard(stat)
                     }
                 }
             }
         }
     }
 
-    // Date Picker
+    // Date Picker Dialog
     if (showDatePicker) {
         val datePickerState = rememberDatePickerState(
             initialSelectedDateMillis = selectedDate?.atStartOfDay(ZoneId.systemDefault())?.toInstant()?.toEpochMilli()
@@ -410,14 +434,14 @@ fun RestaurantAnalyticsScreen(
         }
     }
 
-    // Start Time Picker
+    // Time Pickers
     if (showStartTimePicker) {
         val timePickerState = rememberTimePickerState(
             initialHour = startTime?.first ?: 0,
             initialMinute = startTime?.second ?: 0,
             is24Hour = true
         )
-        AnalyticsTimePickerDialog(
+        RestaurantTimePickerDialog(
             onDismissRequest = { showStartTimePicker = false },
             confirmButton = {
                 TextButton(onClick = {
@@ -433,14 +457,13 @@ fun RestaurantAnalyticsScreen(
         }
     }
 
-    // End Time Picker
     if (showEndTimePicker) {
         val timePickerState = rememberTimePickerState(
             initialHour = endTime?.first ?: 23,
             initialMinute = endTime?.second ?: 59,
             is24Hour = true
         )
-        AnalyticsTimePickerDialog(
+        RestaurantTimePickerDialog(
             onDismissRequest = { showEndTimePicker = false },
             confirmButton = {
                 TextButton(onClick = {
@@ -457,11 +480,44 @@ fun RestaurantAnalyticsScreen(
     }
 }
 
+
+
+// Composable functions must be defined outside the main function
 @Composable
-fun AnalyticsStatBadge(label: String, count: Int, color: Color) {
+fun RestaurantSummaryCard(orderSummary: RestaurantOrderSummary) {
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly
+            ) {
+                RestaurantSummaryStatColumn("Orders", orderSummary.totalOrders.toString(), Color(0xFF9C27B0))
+                RestaurantSummaryStatColumn("Items Sold", orderSummary.totalItems.toString(), Color(0xFF2196F3))
+                RestaurantSummaryStatColumn("Revenue", "৳${"%.2f".format(orderSummary.totalRevenue)}", Color(0xFF4CAF50))
+            }
+
+            HorizontalDivider()
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly
+            ) {
+                RestaurantSummaryStatColumn("Pending", orderSummary.pendingOrders.toString(), Color(0xFFFF9800))
+                RestaurantSummaryStatColumn("Accepted", orderSummary.acceptedOrders.toString(), Color(0xFF2196F3))
+                RestaurantSummaryStatColumn("Delivered", orderSummary.deliveredOrders.toString(), Color(0xFF4CAF50))
+            }
+        }
+    }
+}
+
+@Composable
+fun RestaurantSummaryStatColumn(label: String, value: String, color: Color) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
-            text = count.toString(),
+            text = value,
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold,
             color = color
@@ -475,46 +531,59 @@ fun AnalyticsStatBadge(label: String, count: Int, color: Color) {
 }
 
 @Composable
-fun AnalyticsItemStatsCard(stat: ItemOrderStats) {
+fun RestaurantItemCard(stat: RestaurantItemStats) {
     Card(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
-        )
+        elevation = CardDefaults.cardElevation(2.dp)
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
+            // Item Name and Total Revenue
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stat.itemName,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "৳${"%.2f".format(stat.totalRevenue)}",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            Spacer(Modifier.height(4.dp))
+
             Text(
-                text = stat.itemName,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold
+                text = "Total Quantity: ${stat.totalQuantity}",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
             Spacer(Modifier.height(12.dp))
+            HorizontalDivider()
+            Spacer(Modifier.height(12.dp))
+
+            // Status Breakdown
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                AnalyticsOrderCountBadge(
-                    label = "Pending",
-                    count = stat.pendingCount,
-                    color = Color(0xFFFF9800)
-                )
-                AnalyticsOrderCountBadge(
-                    label = "Accepted",
-                    count = stat.acceptedCount,
-                    color = Color(0xFF2196F3)
-                )
-                AnalyticsOrderCountBadge(
-                    label = "Delivered",
-                    count = stat.deliveredCount,
-                    color = Color(0xFF4CAF50)
-                )
+                RestaurantStatusBadge("Pending", stat.pendingCount, Color(0xFFFF9800))
+                RestaurantStatusBadge("Accepted", stat.acceptedCount, Color(0xFF2196F3))
+                RestaurantStatusBadge("Delivered", stat.deliveredCount, Color(0xFF4CAF50))
             }
         }
     }
 }
 
 @Composable
-fun AnalyticsOrderCountBadge(label: String, count: Int, color: Color) {
+fun RestaurantStatusBadge(label: String, count: Int, color: Color) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier.padding(horizontal = 8.dp)
@@ -522,12 +591,12 @@ fun AnalyticsOrderCountBadge(label: String, count: Int, color: Color) {
         Surface(
             shape = CircleShape,
             color = color.copy(alpha = 0.15f),
-            modifier = Modifier.size(48.dp)
+            modifier = Modifier.size(40.dp)
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Text(
                     text = count.toString(),
-                    style = MaterialTheme.typography.titleLarge,
+                    style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     color = color
                 )
@@ -544,7 +613,7 @@ fun AnalyticsOrderCountBadge(label: String, count: Int, color: Color) {
 }
 
 @Composable
-fun AnalyticsTimePickerDialog(
+fun RestaurantTimePickerDialog(
     onDismissRequest: () -> Unit,
     confirmButton: @Composable () -> Unit,
     dismissButton: @Composable () -> Unit,
