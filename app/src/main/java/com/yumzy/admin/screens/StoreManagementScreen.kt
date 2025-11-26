@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -25,6 +26,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -83,9 +85,16 @@ fun StoreManagementScreen(navController: NavController) {
                 val miniResResult = db.collection("mini_restaurants").get().await()
 
                 mainCategories = mainCatsResult.documents.mapNotNull { it.toObject(MainCategory::class.java)?.copy(id = it.id) }
+
+                // UPDATED: Sorted by Priority
                 val subCategories = subCatsResult.documents.mapNotNull { it.toObject(StoreSubCategory::class.java)?.copy(id = it.id) }
+                    .sortedBy { it.priority }
+
                 allSubLocations = locationsResult.documents.flatMap { it.toObject(LocationData::class.java)?.subLocations ?: emptyList() }.distinct()
+
+                // UPDATED: Sorted by Priority
                 miniRestaurants = miniResResult.documents.mapNotNull { it.toObject(MiniRestaurant::class.java)?.copy(id = it.id) }
+                    .sortedBy { it.priority }
 
                 val subCategoriesMap = subCategories.groupBy { it.parentCategory }
                 groupedCategories = mainCategories.map { mainCat ->
@@ -258,7 +267,7 @@ fun StoreManagementScreen(navController: NavController) {
                 mainCategories = mainCategories,
                 allLocations = allSubLocations,
                 onDismiss = { showAddEditDialog = false },
-                onSave = { name: String, imageUri: Uri?, parentId: String, locations: List<String>, openStatus: Boolean ->
+                onSave = { name: String, imageUri: Uri?, parentId: String, locations: List<String>, openStatus: Boolean, password: String, priority: Int ->
                     coroutineScope.launch {
                         try {
                             // Show loading
@@ -293,7 +302,9 @@ fun StoreManagementScreen(navController: NavController) {
                                 "imageUrl" to imageUrl,
                                 "parentCategory" to parentId,
                                 "availableLocations" to locations,
-                                "open" to if (openStatus) "yes" else "no"
+                                "open" to if (openStatus) "yes" else "no",
+                                "password" to password, // Added Password
+                                "priority" to priority  // Added Priority
                             )
 
                             val task = if (restaurantToEdit == null) {
@@ -324,7 +335,7 @@ fun StoreManagementScreen(navController: NavController) {
                 mainCategories = mainCategories,
                 allLocations = allSubLocations,
                 onDismiss = { showAddCategoryDialog = false },
-                onSave = { name: String, imageUri: Uri?, parentId: String, locations: List<String> ->
+                onSave = { name: String, imageUri: Uri?, parentId: String, locations: List<String>, priority: Int ->
                     coroutineScope.launch {
                         try {
                             if (imageUri == null) {
@@ -346,7 +357,8 @@ fun StoreManagementScreen(navController: NavController) {
                                 "name" to name,
                                 "imageUrl" to imageUrl,
                                 "parentCategory" to parentId,
-                                "availableLocations" to locations
+                                "availableLocations" to locations,
+                                "priority" to priority // Added Priority
                             )
 
                             Firebase.firestore.collection("store_sub_categories").add(newCategory).await()
@@ -367,7 +379,7 @@ fun StoreManagementScreen(navController: NavController) {
                 allLocations = allSubLocations,
                 subCategory = category,
                 onDismiss = { categoryToEdit = null },
-                onSave = { name: String, imageUri: Uri?, parentId: String, locations: List<String> ->
+                onSave = { name: String, imageUri: Uri?, parentId: String, locations: List<String>, priority: Int ->
                     coroutineScope.launch {
                         try {
                             Toast.makeText(context, "Uploading image...", Toast.LENGTH_SHORT).show()
@@ -389,7 +401,8 @@ fun StoreManagementScreen(navController: NavController) {
                                 "name" to name,
                                 "imageUrl" to imageUrl,
                                 "parentCategory" to parentId,
-                                "availableLocations" to locations
+                                "availableLocations" to locations,
+                                "priority" to priority // Added Priority
                             )
 
                             Firebase.firestore.collection("store_sub_categories").document(category.id)
@@ -467,10 +480,17 @@ fun CategoriesManagementContent(
                                 contentScale = ContentScale.Crop
                             )
                             Spacer(modifier = Modifier.width(12.dp))
-                            Text(
-                                text = subCat.name,
-                                style = MaterialTheme.typography.titleMedium
-                            )
+                            Column {
+                                Text(
+                                    text = subCat.name,
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = "Priority: ${subCat.priority}", // Show Priority
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.Gray
+                                )
+                            }
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
@@ -595,13 +615,20 @@ fun MiniRestaurantAdminCard(
                         )
                     }
                 }
-                Text(
-                    text = restaurant.name,
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White,
-                    fontSize = 22.sp
-                )
+                Column {
+                    Text(
+                        text = restaurant.name,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        fontSize = 22.sp
+                    )
+                    Text(
+                        text = "Priority: ${restaurant.priority}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.White.copy(alpha = 0.8f)
+                    )
+                }
             }
         }
     }
@@ -614,12 +641,16 @@ fun AddEditMiniRestaurantDialog(
     mainCategories: List<MainCategory>,
     allLocations: List<String>,
     onDismiss: () -> Unit,
-    onSave: (String, Uri?, String, List<String>, Boolean) -> Unit,
+    onSave: (String, Uri?, String, List<String>, Boolean, String, Int) -> Unit,
     onDelete: ((MiniRestaurant) -> Unit)? = null
 ) {
     var name by remember { mutableStateOf(restaurant?.name ?: "") }
     var selectedImageUri by remember { mutableStateOf<Uri?>(null) }
     var isOpen by remember { mutableStateOf(restaurant?.open?.equals("yes", true) ?: true) }
+
+    // UPDATED: New State variables
+    var password by remember { mutableStateOf(restaurant?.password ?: "") }
+    var priority by remember { mutableStateOf(restaurant?.priority?.toString() ?: "1") }
 
     var expanded by remember { mutableStateOf(false) }
     var selectedParent by remember { mutableStateOf(mainCategories.find { it.id == restaurant?.parentCategory }) }
@@ -637,6 +668,22 @@ fun AddEditMiniRestaurantDialog(
                 Text(if (restaurant == null) "Add Shop" else "Edit Shop", style = MaterialTheme.typography.titleLarge)
 
                 TextField(value = name, onValueChange = { name = it }, label = { Text("Shop Name") })
+
+                // UPDATED: Password and Priority Fields
+                TextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("Password") },
+                    placeholder = { Text("For restaurant login") }
+                )
+
+                TextField(
+                    value = priority,
+                    onValueChange = { if (it.all { char -> char.isDigit() }) priority = it },
+                    label = { Text("Priority") },
+                    placeholder = { Text("Lower number shows first") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                )
 
                 // Image Picker Field
                 OutlinedCard(
@@ -774,7 +821,7 @@ fun AddEditMiniRestaurantDialog(
                             if (restaurant == null && selectedImageUri == null) {
                                 return@Button
                             }
-                            onSave(name, selectedImageUri, parent.id, selectedLocations, isOpen)
+                            onSave(name, selectedImageUri, parent.id, selectedLocations, isOpen, password, priority.toIntOrNull() ?: 0)
                         }) { Text("Save") }
                     }
                 }
@@ -790,7 +837,7 @@ fun EditCategoryDialog(
     allLocations: List<String>,
     subCategory: StoreSubCategory? = null,
     onDismiss: () -> Unit,
-    onSave: (String, Uri?, String, List<String>) -> Unit,
+    onSave: (String, Uri?, String, List<String>, Int) -> Unit,
     onDelete: (() -> Unit)? = null
 ) {
     var name by remember { mutableStateOf(subCategory?.name ?: "") }
@@ -798,6 +845,9 @@ fun EditCategoryDialog(
     var expanded by remember { mutableStateOf(false) }
     var selectedParent by remember { mutableStateOf(mainCategories.find { it.id == subCategory?.parentCategory }) }
     var selectedLocations by remember { mutableStateOf(subCategory?.availableLocations ?: emptyList()) }
+
+    // UPDATED: Priority State
+    var priority by remember { mutableStateOf(subCategory?.priority?.toString() ?: "1") }
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -811,6 +861,14 @@ fun EditCategoryDialog(
                 Text(if (subCategory == null) "Add Sub-Category" else "Edit Sub-Category", style = MaterialTheme.typography.titleLarge)
 
                 TextField(value = name, onValueChange = { name = it }, label = { Text("Sub-Category Name") })
+
+                // UPDATED: Priority Field
+                TextField(
+                    value = priority,
+                    onValueChange = { if (it.all { char -> char.isDigit() }) priority = it },
+                    label = { Text("Priority") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                )
 
                 // Image Picker Field
                 OutlinedCard(
@@ -928,7 +986,7 @@ fun EditCategoryDialog(
                         if (subCategory == null && selectedImageUri == null) {
                             return@Button
                         }
-                        onSave(name, selectedImageUri, currentParent.id, selectedLocations)
+                        onSave(name, selectedImageUri, currentParent.id, selectedLocations, priority.toIntOrNull() ?: 0)
                     }) {
                         Text("Save")
                     }

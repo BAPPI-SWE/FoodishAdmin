@@ -12,7 +12,8 @@ data class StoreSubCategory(
     val name: String = "",
     val parentCategory: String = "",
     val imageUrl: String? = null,
-    val availableLocations: List<String> = emptyList()
+    val availableLocations: List<String> = emptyList(),
+    val priority: Int = 0
 )
 
 data class GroupedCategory(
@@ -20,17 +21,18 @@ data class GroupedCategory(
     val subCategories: List<StoreSubCategory>
 )
 
-// NEW DATA CLASS FOR MINI RESTAURANTS
 data class MiniRestaurant(
     val id: String = "",
     val name: String = "",
     val imageUrl: String = "",
     val open: String = "yes", // "yes" or "no"
     val parentCategory: String = "",
-    val availableLocations: List<String> = emptyList()
+    val availableLocations: List<String> = emptyList(),
+    val password: String = "",
+    val priority: Int = 0
 )
 
-// NEW DATA CLASS FOR STORE ITEMS
+// UPDATED: Added priority to StoreItem
 data class StoreItem(
     val id: String = "",
     val name: String = "",
@@ -41,5 +43,6 @@ data class StoreItem(
     val miniRes: String = "", // The ID of the mini restaurant
     val additionalDeliveryCharge: Double = 0.0,
     val additionalServiceCharge: Double = 0.0,
-    val stock: String = "yes" // "yes" or "no"
+    val stock: String = "yes", // "yes" or "no"
+    val priority: Int = 0 // Added Priority
 )

@@ -22,7 +22,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -63,7 +63,9 @@ fun MiniRestaurantItemListScreen(
                     .whereEqualTo("miniRes", miniResId)
                     .whereEqualTo("subCategory", subCategoryName)
                     .get().await()
+                // UPDATED: Sorted by priority
                 items = result.documents.mapNotNull { it.toObject(StoreItem::class.java)?.copy(id = it.id) }
+                    .sortedBy { it.priority }
             } catch (e: Exception) {
                 Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
             } finally {
@@ -226,6 +228,8 @@ fun AdminStoreItemCard(
             ) {
                 Column {
                     Text(item.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    // UPDATED: Display Priority
+                    Text("Priority: ${item.priority}", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
                     Text("৳${"%.2f".format(item.price)}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
                 }
                 Row(
@@ -278,6 +282,9 @@ fun AddEditStoreItemDialog(
     var selectedImageUri by remember { mutableStateOf<Uri?>(null) }
     var deliveryCharge by remember { mutableStateOf(item?.additionalDeliveryCharge?.toString() ?: "0") }
     var serviceCharge by remember { mutableStateOf(item?.additionalServiceCharge?.toString() ?: "0") }
+
+    // UPDATED: Priority state
+    var priority by remember { mutableStateOf(item?.priority?.toString() ?: "1") }
 
     // Multi-variant fields
     var hasMultiVariant by remember { mutableStateOf(false) }
@@ -333,6 +340,15 @@ fun AddEditStoreItemDialog(
                     Text(if (item == null) "Add Item" else "Edit Item", style = MaterialTheme.typography.titleLarge)
 
                     TextField(value = name, onValueChange = { name = it }, label = { Text("Item Name") })
+
+                    // UPDATED: Priority Field
+                    TextField(
+                        value = priority,
+                        onValueChange = { if (it.all { char -> char.isDigit() }) priority = it },
+                        label = { Text("Priority") },
+                        placeholder = { Text("Lower number shows first") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                    )
 
                     // Image Picker Field
                     OutlinedCard(
@@ -579,7 +595,8 @@ fun AddEditStoreItemDialog(
                                     "additionalServiceCharge" to serviceDouble,
                                     "miniRes" to fixedMiniResId,
                                     "subCategory" to fixedSubCategory,
-                                    "stock" to (item?.stock ?: "yes")
+                                    "stock" to (item?.stock ?: "yes"),
+                                    "priority" to (priority.toIntOrNull() ?: 0) // UPDATED: Save priority
                                 )
 
                                 if (hasMultiVariant) {
