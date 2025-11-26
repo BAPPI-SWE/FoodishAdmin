@@ -22,7 +22,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.Query
@@ -48,10 +47,13 @@ data class AdminOrder(
     val items: List<OrderItemDetail> = emptyList()
 )
 
+// UPDATED: Added miniResName and partnerStatus
 data class OrderItemDetail(
     val name: String = "",
     val quantity: Int = 0,
-    val price: Double = 0.0
+    val price: Double = 0.0,
+    val miniResName: String? = null,
+    val partnerStatus: String? = null
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -102,7 +104,10 @@ fun LiveOrdersScreen() {
                                     quantity = (itemMap["quantity"] as? Number)?.toInt() ?: 0,
                                     price = (itemMap["itemPrice"] as? Number)?.toDouble()
                                         ?: (itemMap["price"] as? Number)?.toDouble()
-                                        ?: 0.0
+                                        ?: 0.0,
+                                    // Mapping new fields
+                                    miniResName = itemMap["miniResName"] as? String,
+                                    partnerStatus = itemMap["partnerStatus"] as? String
                                 )
                             }
 
@@ -491,7 +496,7 @@ fun EnhancedOrderCard(order: AdminOrder) {
             Divider()
             Spacer(Modifier.height(12.dp))
 
-            // Items
+            // Items - UPDATED UI
             Text(
                 "Items:",
                 style = MaterialTheme.typography.titleSmall,
@@ -503,18 +508,57 @@ fun EnhancedOrderCard(order: AdminOrder) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween
+                        .padding(vertical = 4.dp), // Increased padding slightly for spacing
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        "${item.quantity}x ${item.name}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.weight(1f)
-                    )
+                    // Item Name + MiniRes Name + Partner Status Badge
+                    Column(modifier = Modifier.weight(1f)) {
+                        // Logic from Rider App
+                        val displayText = if (!item.miniResName.isNullOrBlank()) {
+                            "${item.quantity}x ${item.name} (${item.miniResName})"
+                        } else {
+                            "${item.quantity}x ${item.name}"
+                        }
+
+                        Text(
+                            displayText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+
+                        // Show partner status badge if available
+                        if (!item.partnerStatus.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(4.dp),
+                                color = when (item.partnerStatus) {
+                                    "Accepted" -> Color(0xFF0D47A1).copy(alpha = 0.15f)
+                                    "Ready" -> Color(0xFF2E7D32).copy(alpha = 0.15f)
+                                    else -> Color.Gray.copy(alpha = 0.15f)
+                                },
+                                modifier = Modifier.padding(top = 4.dp)
+                            ) {
+                                Text(
+                                    text = item.partnerStatus,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = when (item.partnerStatus) {
+                                        "Accepted" -> Color(0xFF0D47A1)
+                                        "Ready" -> Color(0xFF2E7D32)
+                                        else -> Color.Gray
+                                    },
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+
+                    // Item Price
                     Text(
                         "৳${item.price * item.quantity}",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = Color.Gray
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary
                     )
                 }
             }

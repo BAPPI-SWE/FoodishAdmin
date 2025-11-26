@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.LocationOn
@@ -25,30 +26,30 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-// --- Data class for individual items in an order ---
+// --- UPDATED Data class for individual items in an order ---
 data class RiderOrderItem(
     val itemName: String = "",
     val quantity: Int = 0,
-    val miniResName: String = "N/A" // To show which mini-restaurant the item is from
+    val miniResName: String = "N/A", // To show which mini-restaurant the item is from
+    val price: Double = 0.0, // Added Price
+    val partnerStatus: String? = null // Added Partner Status
 )
 
 
-// --- UPDATED BLUEPRINT ---
-// Added deliveryCharge, serviceCharge, and more user details
+// --- BLUEPRINT ---
 data class RiderOrderDetail(
     val id: String = "",
     val restaurantName: String = "",
     val userName: String = "",
-    val userPhone: String = "", // Added user phone
-    val userSubLocation: String = "", // Added user sub-location
+    val userPhone: String = "",
+    val userSubLocation: String = "",
     val totalPrice: Double = 0.0,
     val deliveryCharge: Double = 0.0,
     val serviceCharge: Double = 0.0,
     val orderStatus: String = "",
-    val items: List<RiderOrderItem> = emptyList() // Using the new data class
+    val items: List<RiderOrderItem> = emptyList()
 )
 
-// This new class will hold all our calculated totals
 data class DailyTotals(
     val totalItems: Int = 0,
     val totalGoodsValue: Double = 0.0,
@@ -102,7 +103,11 @@ fun RiderDetailsScreen(
                     RiderOrderItem(
                         itemName = itemMap["itemName"] as? String ?: "Unknown Item",
                         quantity = (itemMap["quantity"] as? Long)?.toInt() ?: 0,
-                        miniResName = itemMap["miniResName"] as? String ?: "N/A"
+                        miniResName = itemMap["miniResName"] as? String ?: "",
+                        // Extracting new fields
+                        price = (itemMap["itemPrice"] as? Number)?.toDouble()
+                            ?: (itemMap["price"] as? Number)?.toDouble() ?: 0.0,
+                        partnerStatus = itemMap["partnerStatus"] as? String
                     )
                 }
 
@@ -238,7 +243,7 @@ fun SummaryRow(label: String, value: String) {
     }
 }
 
-// --- NEW, DETAILED ORDER CARD ---
+// --- UPDATED, DETAILED ORDER CARD ---
 @Composable
 fun OrderDetailCard(order: RiderOrderDetail) {
     val statusColor = when (order.orderStatus) {
@@ -306,7 +311,7 @@ fun OrderDetailCard(order: RiderOrderDetail) {
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
-            // Item List
+            // Item List - UPDATED to match Rider App / Live Orders Style
             Text(
                 "Items:",
                 style = MaterialTheme.typography.labelLarge,
@@ -315,17 +320,58 @@ fun OrderDetailCard(order: RiderOrderDetail) {
             Spacer(Modifier.height(8.dp))
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 order.items.forEach { item ->
-                    Row(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        // Name + MiniRes + Partner Status
+                        Column(modifier = Modifier.weight(1f)) {
+                            // Rider App Logic
+                            val displayText = if (!item.miniResName.isNullOrBlank() && item.miniResName != "N/A") {
+                                "${item.quantity}x ${item.itemName} (${item.miniResName})"
+                            } else {
+                                "${item.quantity}x ${item.itemName}"
+                            }
+
+                            Text(
+                                text = displayText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+
+                            // Partner Status Badge
+                            if (!item.partnerStatus.isNullOrBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(4.dp),
+                                    color = when (item.partnerStatus) {
+                                        "Accepted" -> Color(0xFF0D47A1).copy(alpha = 0.15f)
+                                        "Ready" -> Color(0xFF2E7D32).copy(alpha = 0.15f)
+                                        else -> Color.Gray.copy(alpha = 0.15f)
+                                    },
+                                    modifier = Modifier.padding(top = 4.dp)
+                                ) {
+                                    Text(
+                                        text = item.partnerStatus,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = when (item.partnerStatus) {
+                                            "Accepted" -> Color(0xFF0D47A1)
+                                            "Ready" -> Color(0xFF2E7D32)
+                                            else -> Color.Gray
+                                        },
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+
+                        // Price
                         Text(
-                            text = "${item.quantity}x ${item.itemName}",
+                            text = "৳${"%.1f".format(item.price * item.quantity)}",
                             style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Text(
-                            text = "(${item.miniResName})",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontSize = 11.sp
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
                         )
                     }
                 }
