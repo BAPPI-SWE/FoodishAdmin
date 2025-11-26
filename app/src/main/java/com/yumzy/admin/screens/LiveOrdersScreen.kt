@@ -1,5 +1,8 @@
 package com.yumzy.admin.screens
 
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -11,12 +14,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
-import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -31,11 +34,12 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.util.*
 
-// Enhanced order data class with all details
+// Enhanced order data class with phone number
 data class AdminOrder(
     val id: String = "",
     val restaurantName: String = "",
     val userName: String = "",
+    val userPhone: String = "",
     val userSubLocation: String = "",
     val riderName: String? = null,
     val orderStatus: String = "",
@@ -68,8 +72,8 @@ fun LiveOrdersScreen() {
     var endDate by remember { mutableStateOf<LocalDate?>(null) }
 
     // Time range filter
-    var startTime by remember { mutableStateOf<Pair<Int, Int>?>(null) } // Hour, Minute
-    var endTime by remember { mutableStateOf<Pair<Int, Int>?>(null) } // Hour, Minute
+    var startTime by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+    var endTime by remember { mutableStateOf<Pair<Int, Int>?>(null) }
 
     // Available filter options
     val allStatuses = listOf("Pending", "Accepted", "Preparing", "On the way", "Delivered", "Rejected", "Cancelled")
@@ -79,7 +83,7 @@ fun LiveOrdersScreen() {
     LaunchedEffect(key1 = Unit) {
         Firebase.firestore.collection("orders")
             .orderBy("createdAt", Query.Direction.DESCENDING)
-            .limit(200) // Increased limit for better filtering
+            .limit(200)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     isLoading = false
@@ -106,6 +110,7 @@ fun LiveOrdersScreen() {
                                 id = doc.id,
                                 restaurantName = doc.getString("restaurantName") ?: "",
                                 userName = doc.getString("userName") ?: "",
+                                userPhone = doc.getString("userPhone") ?: "",
                                 userSubLocation = doc.getString("userSubLocation") ?: "N/A",
                                 riderName = doc.getString("riderName"),
                                 orderStatus = doc.getString("orderStatus") ?: "",
@@ -138,7 +143,7 @@ fun LiveOrdersScreen() {
             // Sub-location filter
             val locationMatch = selectedSubLocations.isEmpty() || selectedSubLocations.contains(order.userSubLocation)
 
-            // Search filter (search in item names)
+            // Search filter
             val searchMatch = if (searchQuery.isBlank()) {
                 true
             } else {
@@ -166,7 +171,7 @@ fun LiveOrdersScreen() {
                 val afterStart = startDate?.let { orderDate.isAfter(it.minusDays(1)) } ?: true
                 val beforeEnd = endDate?.let { orderDate.isBefore(it.plusDays(1)) } ?: true
 
-                // Time filter (only if on the same date or no date filter)
+                // Time filter
                 val timeMatch = if (startTime != null || endTime != null) {
                     val orderTimeInMinutes = orderHour * 60 + orderMinute
                     val startTimeInMinutes = startTime?.let { it.first * 60 + it.second } ?: 0
@@ -202,7 +207,6 @@ fun LiveOrdersScreen() {
                     }
                 },
                 actions = {
-                    // Date filter button
                     IconButton(onClick = { showDateFilter = true }) {
                         Badge(
                             containerColor = if (startDate != null || endDate != null)
@@ -212,7 +216,6 @@ fun LiveOrdersScreen() {
                         }
                     }
 
-                    // Filter button with badge
                     IconButton(onClick = { showFilterDialog = true }) {
                         if (activeFilterCount > 0) {
                             Badge(
@@ -252,7 +255,7 @@ fun LiveOrdersScreen() {
                 shape = RoundedCornerShape(12.dp)
             )
 
-            // Active status filters chips
+            // Active filters display
             if (selectedStatuses.isNotEmpty()) {
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
@@ -269,7 +272,6 @@ fun LiveOrdersScreen() {
                 }
             }
 
-            // Active location filters chips
             if (selectedSubLocations.isNotEmpty()) {
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
@@ -286,7 +288,6 @@ fun LiveOrdersScreen() {
                 }
             }
 
-            // Date range display
             if (startDate != null || endDate != null) {
                 Surface(
                     modifier = Modifier
@@ -322,7 +323,6 @@ fun LiveOrdersScreen() {
                 }
             }
 
-            // Time range display
             if (startTime != null || endTime != null) {
                 Surface(
                     modifier = Modifier
@@ -358,7 +358,6 @@ fun LiveOrdersScreen() {
                 }
             }
 
-            // Clear all filters button
             if (activeFilterCount > 0 || searchQuery.isNotEmpty()) {
                 TextButton(
                     onClick = {
@@ -415,7 +414,6 @@ fun LiveOrdersScreen() {
         }
     }
 
-    // Filter dialog
     if (showFilterDialog) {
         FilterDialog(
             allStatuses = allStatuses,
@@ -428,7 +426,6 @@ fun LiveOrdersScreen() {
         )
     }
 
-    // Date filter dialog
     if (showDateFilter) {
         DateTimeRangeFilterDialog(
             startDate = startDate,
@@ -447,6 +444,8 @@ fun LiveOrdersScreen() {
 @Composable
 fun EnhancedOrderCard(order: AdminOrder) {
     val sdf = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()) }
+    val context = LocalContext.current
+
     val statusColor = when (order.orderStatus) {
         "Pending" -> Color(0xFF757575)
         "Accepted", "Preparing" -> Color(0xFF0D47A1)
@@ -462,7 +461,7 @@ fun EnhancedOrderCard(order: AdminOrder) {
         shape = RoundedCornerShape(12.dp)
     ) {
         Column(Modifier.padding(16.dp)) {
-            // Header: Restaurant and Price
+            // Header
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -492,7 +491,7 @@ fun EnhancedOrderCard(order: AdminOrder) {
             Divider()
             Spacer(Modifier.height(12.dp))
 
-            // Order Items
+            // Items
             Text(
                 "Items:",
                 style = MaterialTheme.typography.titleSmall,
@@ -524,15 +523,71 @@ fun EnhancedOrderCard(order: AdminOrder) {
             Divider()
             Spacer(Modifier.height(12.dp))
 
-            // Customer and Location Info
+            // Customer Info with Contact Actions
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     InfoRow(label = "Customer:", value = order.userName)
                     InfoRow(label = "Location:", value = order.userSubLocation)
                     InfoRow(label = "Rider:", value = order.riderName ?: "Not Assigned")
+
+                    // Phone number with icons
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(vertical = 2.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Phone,
+                            contentDescription = "Phone",
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            order.userPhone,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+
+                // Contact Action Buttons
+                Row {
+                    IconButton(onClick = {
+                        val intent = Intent(Intent.ACTION_DIAL, Uri.parse("tel:${order.userPhone}"))
+                        context.startActivity(intent)
+                    }) {
+                        Icon(
+                            Icons.Default.Call,
+                            contentDescription = "Call Customer",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
+                    IconButton(onClick = {
+                        try {
+                            var formattedNumber = order.userPhone.replace(Regex("[^0-9+]"), "")
+                            if (formattedNumber.startsWith("01") && formattedNumber.length == 11) {
+                                formattedNumber = "+880${formattedNumber.substring(1)}"
+                            }
+                            val intent = Intent(Intent.ACTION_VIEW).apply {
+                                data = Uri.parse("https://api.whatsapp.com/send?phone=$formattedNumber")
+                                setPackage("com.whatsapp")
+                            }
+                            context.startActivity(intent)
+                        } catch (e: Exception) {
+                            Toast.makeText(context, "WhatsApp is not installed.", Toast.LENGTH_SHORT).show()
+                        }
+                    }) {
+                        Icon(
+                            Icons.Default.Chat,
+                            contentDescription = "WhatsApp Customer",
+                            tint = Color(0xFF25D366)
+                        )
+                    }
                 }
             }
 
@@ -603,8 +658,7 @@ fun FilterDialog(
             shape = RoundedCornerShape(16.dp)
         ) {
             Column(
-                modifier = Modifier
-                    .padding(16.dp)
+                modifier = Modifier.padding(16.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -626,7 +680,6 @@ fun FilterDialog(
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Status filters
                     item {
                         Text(
                             "Order Status",
@@ -661,7 +714,6 @@ fun FilterDialog(
                         }
                     }
 
-                    // Sub-location filters
                     if (allSubLocations.isNotEmpty()) {
                         item {
                             Spacer(Modifier.height(16.dp))
@@ -755,7 +807,6 @@ fun DateTimeRangeFilterDialog(
 
                 Spacer(Modifier.height(16.dp))
 
-                // Date Range Section
                 Text(
                     "Date Range",
                     style = MaterialTheme.typography.titleMedium,
@@ -782,45 +833,6 @@ fun DateTimeRangeFilterDialog(
                     Icon(Icons.Default.DateRange, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
                     Text(endDate?.toString() ?: "Select End Date")
-                }
-
-                Spacer(Modifier.height(16.dp))
-                Divider()
-                Spacer(Modifier.height(16.dp))
-
-                // Time Range Section
-                Text(
-                    "Time Range",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-
-                Spacer(Modifier.height(8.dp))
-
-                OutlinedButton(
-                    onClick = { showStartTimePicker = true },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Default.AccessTime, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        startTime?.let { "${it.first}:${it.second.toString().padStart(2, '0')}" }
-                            ?: "Select Start Time"
-                    )
-                }
-
-                Spacer(Modifier.height(8.dp))
-
-                OutlinedButton(
-                    onClick = { showEndTimePicker = true },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Default.AccessTime, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        endTime?.let { "${it.first}:${it.second.toString().padStart(2, '0')}" }
-                            ?: "Select End Time"
-                    )
                 }
 
                 Spacer(Modifier.height(16.dp))
