@@ -26,17 +26,14 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-// --- UPDATED Data class for individual items in an order ---
 data class RiderOrderItem(
     val itemName: String = "",
     val quantity: Int = 0,
-    val miniResName: String = "N/A", // To show which mini-restaurant the item is from
-    val price: Double = 0.0, // Added Price
-    val partnerStatus: String? = null // Added Partner Status
+    val miniResName: String = "N/A",
+    val price: Double = 0.0,
+    val partnerStatus: String? = null
 )
 
-
-// --- BLUEPRINT ---
 data class RiderOrderDetail(
     val id: String = "",
     val restaurantName: String = "",
@@ -47,6 +44,7 @@ data class RiderOrderDetail(
     val deliveryCharge: Double = 0.0,
     val serviceCharge: Double = 0.0,
     val orderStatus: String = "",
+    val payment: String = "Online", // NEW: Payment field
     val items: List<RiderOrderItem> = emptyList()
 )
 
@@ -54,7 +52,8 @@ data class DailyTotals(
     val totalItems: Int = 0,
     val totalGoodsValue: Double = 0.0,
     val totalDeliveryCharge: Double = 0.0,
-    val totalServiceCharge: Double = 0.0
+    val totalServiceCharge: Double = 0.0,
+    val totalOnlineCollected: Double = 0.0 // NEW: Statistic for online payments
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -63,8 +62,8 @@ fun RiderDetailsScreen(
     riderId: String,
     riderName: String,
     dateMillis: Long,
-    startTimeMillis: Long = -1L,  // -1 means no time filter
-    endTimeMillis: Long = -1L,    // -1 means no time filter
+    startTimeMillis: Long = -1L,
+    endTimeMillis: Long = -1L,
     navController: NavController
 ) {
     var orders by remember { mutableStateOf<List<RiderOrderDetail>>(emptyList()) }
@@ -74,8 +73,6 @@ fun RiderDetailsScreen(
 
     LaunchedEffect(key1 = Unit) {
         val zoneId = ZoneId.systemDefault()
-
-        // Use time filters if provided, otherwise use full day
         val startOfDay = selectedDate.atStartOfDay(zoneId).toInstant().toEpochMilli()
         val endOfDay = selectedDate.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli()
 
@@ -98,13 +95,11 @@ fun RiderDetailsScreen(
                 }
                 val itemsData = doc.get("items") as? List<Map<String, Any>> ?: emptyList()
 
-                // Map the Firestore item data to our new RiderOrderItem data class
                 val mappedItems = itemsData.map { itemMap ->
                     RiderOrderItem(
                         itemName = itemMap["itemName"] as? String ?: "Unknown Item",
                         quantity = (itemMap["quantity"] as? Long)?.toInt() ?: 0,
                         miniResName = itemMap["miniResName"] as? String ?: "",
-                        // Extracting new fields
                         price = (itemMap["itemPrice"] as? Number)?.toDouble()
                             ?: (itemMap["price"] as? Number)?.toDouble() ?: 0.0,
                         partnerStatus = itemMap["partnerStatus"] as? String
@@ -121,25 +116,30 @@ fun RiderDetailsScreen(
                     deliveryCharge = doc.getDouble("deliveryCharge") ?: 0.0,
                     serviceCharge = doc.getDouble("serviceCharge") ?: 0.0,
                     orderStatus = status,
+                    payment = doc.getString("payment") ?: "Online", // NEW: Fetching payment
                     items = mappedItems
                 )
             }
 
         orders = acceptedOrders
 
-        // --- CALCULATION LOGIC ---
-        val itemsCount = acceptedOrders.sumOf { order ->
-            order.items.sumOf { it.quantity }
-        }
+        // --- CALCULATION LOGIC UPDATED ---
+        val itemsCount = acceptedOrders.sumOf { order -> order.items.sumOf { it.quantity } }
         val deliveryChargeSum = acceptedOrders.sumOf { it.deliveryCharge }
         val serviceChargeSum = acceptedOrders.sumOf { it.serviceCharge }
         val goodsValueSum = acceptedOrders.sumOf { it.totalPrice - it.deliveryCharge - it.serviceCharge }
+
+        // NEW: Calculate Online Collected (Any order that is NOT COD)
+        val onlineCollectedSum = acceptedOrders
+            .filter { it.payment != "COD" }
+            .sumOf { it.totalPrice }
 
         dailyTotals = DailyTotals(
             totalItems = itemsCount,
             totalGoodsValue = goodsValueSum,
             totalDeliveryCharge = deliveryChargeSum,
-            totalServiceCharge = serviceChargeSum
+            totalServiceCharge = serviceChargeSum,
+            totalOnlineCollected = onlineCollectedSum
         )
 
         isLoading = false
@@ -151,20 +151,11 @@ fun RiderDetailsScreen(
                 title = {
                     Column {
                         Text(riderName)
-                        // Show time filter info if applied
                         if (startTimeMillis > 0 || endTimeMillis > 0) {
                             val timeFormatter = DateTimeFormatter.ofPattern("HH:mm")
-                            val startText = if (startTimeMillis > 0) {
-                                Instant.ofEpochMilli(startTimeMillis).atZone(ZoneId.systemDefault()).toLocalTime().format(timeFormatter)
-                            } else "00:00"
-                            val endText = if (endTimeMillis > 0) {
-                                Instant.ofEpochMilli(endTimeMillis).atZone(ZoneId.systemDefault()).toLocalTime().format(timeFormatter)
-                            } else "23:59"
-                            Text(
-                                "Time: $startText - $endText",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            val startText = if (startTimeMillis > 0) Instant.ofEpochMilli(startTimeMillis).atZone(ZoneId.systemDefault()).toLocalTime().format(timeFormatter) else "00:00"
+                            val endText = if (endTimeMillis > 0) Instant.ofEpochMilli(endTimeMillis).atZone(ZoneId.systemDefault()).toLocalTime().format(timeFormatter) else "23:59"
+                            Text("Time: $startText - $endText", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 },
@@ -184,7 +175,7 @@ fun RiderDetailsScreen(
             LazyColumn(
                 modifier = Modifier.padding(paddingValues),
                 contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp) // Increased spacing
+                verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 item {
                     val formatter = DateTimeFormatter.ofPattern("dd MMMM, yyyy")
@@ -204,14 +195,13 @@ fun RiderDetailsScreen(
                     }
                 } else {
                     items(orders) { order ->
-                        OrderDetailCard(order = order) // Using the new detailed card
+                        OrderDetailCard(order = order)
                     }
                 }
             }
         }
     }
 }
-
 
 @Composable
 fun SummaryCard(totals: DailyTotals) {
@@ -227,47 +217,97 @@ fun SummaryCard(totals: DailyTotals) {
             SummaryRow("Total Delivery Charge", "৳${"%.2f".format(totals.totalDeliveryCharge)}")
             HorizontalDivider()
             SummaryRow("Total Service Charge", "৳${"%.2f".format(totals.totalServiceCharge)}")
+            HorizontalDivider()
+            // NEW: Online Collected Row
+            SummaryRow("Total Online Collected", "৳${"%.2f".format(totals.totalOnlineCollected)}", highlight = true)
         }
     }
 }
 
 @Composable
-fun SummaryRow(label: String, value: String) {
+fun SummaryRow(label: String, value: String, highlight: Boolean = false) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Text(label, style = MaterialTheme.typography.bodyLarge)
-        Text(value, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.Bold,
+            color = if (highlight) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+        )
     }
 }
 
-// --- UPDATED, DETAILED ORDER CARD ---
 @Composable
 fun OrderDetailCard(order: RiderOrderDetail) {
+    // State to control the visibility of the payment detail dialog
+    var showPaymentDialog by remember { mutableStateOf(false) }
+
     val statusColor = when (order.orderStatus) {
-        "Delivered" -> Color(0xFF1B5E20) // Dark Green
-        "On the way" -> Color(0xFF0D47A1) // Dark Blue
-        "Accepted", "Preparing" -> Color(0xFFE65100) // Dark Orange
+        "Delivered" -> Color(0xFF1B5E20)
+        "On the way" -> Color(0xFF0D47A1)
+        "Accepted", "Preparing" -> Color(0xFFE65100)
         else -> MaterialTheme.colorScheme.onSurface
     }
+
+    // --- Payment Detail Dialog ---
+    if (showPaymentDialog) {
+        AlertDialog(
+            onDismissRequest = { showPaymentDialog = false },
+            title = { Text("Payment Information") },
+            text = {
+                Column {
+                    Text("Method: ${order.payment}", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(8.dp))
+                    Text("Order ID: ${order.id}", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPaymentDialog = false }) {
+                    Text("OK")
+                }
+            }
+        )
+    }
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
-            // Header: Order ID and Status
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "ID: ${order.id.takeLast(6).uppercase()}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "ID: ${order.id.takeLast(6).uppercase()}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.width(8.dp))
+
+                    // --- Clickable Payment Badge ---
+                    Surface(
+                        color = if(order.payment == "COD") Color.Red.copy(alpha = 0.1f) else Color.Blue.copy(alpha = 0.1f),
+                        shape = RoundedCornerShape(4.dp),
+                        onClick = { showPaymentDialog = true } // Trigger the dialog
+                    ) {
+                        Text(
+                            // Logic: Show "COD" if it's COD, otherwise just show "Online" on the card
+                            text = if (order.payment == "COD") "COD" else "Online",
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if(order.payment == "COD") Color.Red else Color.Blue
+                        )
+                    }
+                }
+
                 Text(
                     text = order.orderStatus,
                     fontWeight = FontWeight.Bold,
@@ -280,43 +320,23 @@ fun OrderDetailCard(order: RiderOrderDetail) {
 
             Spacer(Modifier.height(12.dp))
 
-            // Customer Info
-            Text(
-                text = order.userName,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold
-            )
+            Text(text = order.userName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    Icons.Default.Phone,
-                    contentDescription = "Phone",
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.primary
-                )
+                Icon(Icons.Default.Phone, contentDescription = "Phone", modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(8.dp))
                 Text(text = order.userPhone, style = MaterialTheme.typography.bodyMedium)
             }
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    Icons.Default.LocationOn,
-                    contentDescription = "Location",
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.primary
-                )
+                Icon(Icons.Default.LocationOn, contentDescription = "Location", modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(8.dp))
                 Text(text = order.userSubLocation, style = MaterialTheme.typography.bodyMedium)
             }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
-            // Item List - UPDATED to match Rider App / Live Orders Style
-            Text(
-                "Items:",
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = FontWeight.Bold
-            )
+            Text("Items:", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(8.dp))
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 order.items.forEach { item ->
@@ -325,22 +345,15 @@ fun OrderDetailCard(order: RiderOrderDetail) {
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        // Name + MiniRes + Partner Status
                         Column(modifier = Modifier.weight(1f)) {
-                            // Rider App Logic
                             val displayText = if (!item.miniResName.isNullOrBlank() && item.miniResName != "N/A") {
                                 "${item.quantity}x ${item.itemName} (${item.miniResName})"
                             } else {
                                 "${item.quantity}x ${item.itemName}"
                             }
 
-                            Text(
-                                text = displayText,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium
-                            )
+                            Text(text = displayText, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
 
-                            // Partner Status Badge
                             if (!item.partnerStatus.isNullOrBlank()) {
                                 Surface(
                                     shape = RoundedCornerShape(4.dp),
@@ -366,7 +379,6 @@ fun OrderDetailCard(order: RiderOrderDetail) {
                             }
                         }
 
-                        // Price
                         Text(
                             text = "৳${"%.1f".format(item.price * item.quantity)}",
                             style = MaterialTheme.typography.bodyMedium,
@@ -379,22 +391,27 @@ fun OrderDetailCard(order: RiderOrderDetail) {
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
 
-            // Totals
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                // Optional: Small label indicating the card payment type
                 Text(
-                    "Total Bill: ",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    text = if(order.payment == "COD") "Cash Collection" else "Paid Online",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.Gray
                 )
-                Text(
-                    "৳${"%.2f".format(order.totalPrice)}",
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = MaterialTheme.colorScheme.primary
-                )
+
+                Row {
+                    Text("Total Bill: ", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(
+                        "৳${"%.2f".format(order.totalPrice)}",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
         }
     }
