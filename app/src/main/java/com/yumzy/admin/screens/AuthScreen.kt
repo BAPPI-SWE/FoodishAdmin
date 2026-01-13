@@ -19,7 +19,7 @@ fun AuthScreen(onSignInClick: () -> Unit) {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Text("Yumzy Admin Panel", style = MaterialTheme.typography.headlineMedium)
+            Text("Foodish Admin Panel", style = MaterialTheme.typography.headlineMedium)
             Spacer(modifier = Modifier.height(32.dp))
             Button(onClick = onSignInClick) {
                 Text("Sign in with Google")
