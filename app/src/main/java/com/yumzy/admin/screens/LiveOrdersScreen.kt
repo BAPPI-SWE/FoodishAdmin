@@ -3,6 +3,7 @@ package com.yumzy.admin.screens
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -43,6 +44,7 @@ data class AdminOrder(
     val riderName: String? = null,
     val orderStatus: String = "",
     val totalPrice: Double = 0.0,
+    val note: String = "",
     val createdAt: Timestamp = Timestamp.now(),
     val items: List<OrderItemDetail> = emptyList()
 )
@@ -120,6 +122,7 @@ fun LiveOrdersScreen() {
                                 riderName = doc.getString("riderName"),
                                 orderStatus = doc.getString("orderStatus") ?: "",
                                 totalPrice = doc.getDouble("totalPrice") ?: 0.0,
+                                note = doc.getString("note") ?: "",
                                 createdAt = doc.getTimestamp("createdAt") ?: Timestamp.now(),
                                 items = orderItems
                             )
@@ -446,6 +449,180 @@ fun LiveOrdersScreen() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Note feature — self-contained
+// ---------------------------------------------------------------------------
+
+@Composable
+fun LiveNoteIconButton(orderId: String, existingNote: String) {
+    var showDialog by remember { mutableStateOf(false) }
+    var localNote by remember(existingNote) { mutableStateOf(existingNote) }
+
+    if (showDialog) {
+        LiveNoteDialog(
+            orderId = orderId,
+            initialNote = localNote,
+            onDismiss = { showDialog = false },
+            onSaved = { saved -> localNote = saved; showDialog = false }
+        )
+    }
+
+    IconButton(onClick = { showDialog = true }, modifier = Modifier.size(40.dp)) {
+        Icon(
+            imageVector = if (localNote.isNotBlank()) Icons.Default.NoteAlt else Icons.Default.EditNote,
+            contentDescription = if (localNote.isNotBlank()) "View note" else "Add note",
+            tint = if (localNote.isNotBlank()) Color(0xFFF59E0B) else Color(0xFF9E9E9E),
+            modifier = Modifier.size(26.dp)
+        )
+    }
+}
+
+@Composable
+fun LiveNoteDialog(
+    orderId: String,
+    initialNote: String,
+    onDismiss: () -> Unit,
+    onSaved: (String) -> Unit
+) {
+    var noteText by remember { mutableStateOf(initialNote) }
+    var isSaving by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(16.dp),
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Default.NoteAlt, contentDescription = null, tint = Color(0xFFF59E0B), modifier = Modifier.size(24.dp))
+                Text("Rider Note", fontWeight = FontWeight.Bold)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("View or edit the rider's note for this order.", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                OutlinedTextField(
+                    value = noteText,
+                    onValueChange = { noteText = it },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 90.dp),
+                    placeholder = { Text("No note yet...") },
+                    maxLines = 6,
+                    enabled = !isSaving
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    isSaving = true
+                    Firebase.firestore.collection("orders").document(orderId)
+                        .update("note", noteText.trim())
+                        .addOnCompleteListener { isSaving = false; onSaved(noteText.trim()) }
+                },
+                enabled = !isSaving
+            ) {
+                if (isSaving) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                else Text("Save")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !isSaving) { Text("Cancel") } }
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Status change feature
+// ---------------------------------------------------------------------------
+
+@Composable
+fun StatusChangeBadge(orderId: String, currentStatus: String, statusColor: Color) {
+    var showDialog by remember { mutableStateOf(false) }
+    var localStatus by remember(currentStatus) { mutableStateOf(currentStatus) }
+
+    if (showDialog) {
+        LiveStatusChangeDialog(
+            orderId = orderId,
+            currentStatus = localStatus,
+            onDismiss = { showDialog = false },
+            onChanged = { newStatus -> localStatus = newStatus; showDialog = false }
+        )
+    }
+
+    val localColor = when (localStatus) {
+        "Pending" -> Color(0xFF757575)
+        "Accepted", "Preparing" -> Color(0xFF0D47A1)
+        "On the way" -> Color(0xFFE65100)
+        "Delivered" -> Color(0xFF1B5E20)
+        "Rejected", "Cancelled" -> Color(0xFFD32F2F)
+        else -> Color.Black
+    }
+
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = localColor.copy(alpha = 0.15f),
+        modifier = Modifier.fillMaxWidth(),
+        onClick = { showDialog = true }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Box(modifier = Modifier.size(10.dp).background(localColor, RoundedCornerShape(50)))
+            Spacer(Modifier.width(8.dp))
+            Text(text = localStatus, color = localColor, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.width(6.dp))
+            Icon(Icons.Default.EditNote, contentDescription = "Change status", tint = localColor, modifier = Modifier.size(16.dp))
+        }
+    }
+}
+
+@Composable
+fun LiveStatusChangeDialog(
+    orderId: String,
+    currentStatus: String,
+    onDismiss: () -> Unit,
+    onChanged: (String) -> Unit
+) {
+    var isSaving by remember { mutableStateOf(false) }
+    val targetStatuses = listOf("Pending", "Cancelled")
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(16.dp),
+        title = { Text("Change Order Status", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Current: $currentStatus", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                Spacer(Modifier.height(8.dp))
+                targetStatuses.forEach { status ->
+                    val isSelected = status == currentStatus
+                    val color = if (status == "Cancelled") Color(0xFFD32F2F) else Color(0xFF757575)
+                    OutlinedButton(
+                        onClick = {
+                            if (!isSelected) {
+                                isSaving = true
+                                Firebase.firestore.collection("orders").document(orderId)
+                                    .update("orderStatus", status)
+                                    .addOnCompleteListener { isSaving = false; onChanged(status) }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isSaving && !isSelected,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = color),
+                        border = BorderStroke(1.dp, if (isSelected) color.copy(alpha = 0.3f) else color)
+                    ) {
+                        if (isSaving) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text(if (isSelected) "✓ $status (current)" else status, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !isSaving) { Text("Close") } }
+    )
+}
+
 @Composable
 fun EnhancedOrderCard(order: AdminOrder) {
     val sdf = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()) }
@@ -484,12 +661,15 @@ fun EnhancedOrderCard(order: AdminOrder) {
                         color = Color.Gray
                     )
                 }
-                Text(
-                    "৳${order.totalPrice}",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.primary
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    LiveNoteIconButton(orderId = order.id, existingNote = order.note)
+                    Text(
+                        "৳${order.totalPrice}",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
             }
 
             Spacer(Modifier.height(12.dp))
@@ -619,7 +799,7 @@ fun EnhancedOrderCard(order: AdminOrder) {
                             }
                             val intent = Intent(Intent.ACTION_VIEW).apply {
                                 data = Uri.parse("https://api.whatsapp.com/send?phone=$formattedNumber")
-                                setPackage("com.whatsapp")
+                                setPackage("com.whatsapp.w4b")
                             }
                             context.startActivity(intent)
                         } catch (e: Exception) {
@@ -637,31 +817,8 @@ fun EnhancedOrderCard(order: AdminOrder) {
 
             Spacer(Modifier.height(12.dp))
 
-            // Status Badge
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = statusColor.copy(alpha = 0.15f),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .background(statusColor, RoundedCornerShape(50))
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = order.orderStatus,
-                        color = statusColor,
-                        fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                }
-            }
+            // Clickable Status Badge
+            StatusChangeBadge(orderId = order.id, currentStatus = order.orderStatus, statusColor = statusColor)
         }
     }
 }

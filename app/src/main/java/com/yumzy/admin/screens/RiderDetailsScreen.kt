@@ -7,7 +7,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.NoteAlt
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -16,7 +18,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.navigation.NavController
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.ktx.firestore
@@ -44,7 +45,8 @@ data class RiderOrderDetail(
     val deliveryCharge: Double = 0.0,
     val serviceCharge: Double = 0.0,
     val orderStatus: String = "",
-    val payment: String = "Online", // NEW: Payment field
+    val payment: String = "Online",
+    val note: String = "",           // <-- note field
     val items: List<RiderOrderItem> = emptyList()
 )
 
@@ -53,8 +55,125 @@ data class DailyTotals(
     val totalGoodsValue: Double = 0.0,
     val totalDeliveryCharge: Double = 0.0,
     val totalServiceCharge: Double = 0.0,
-    val totalOnlineCollected: Double = 0.0 // NEW: Statistic for online payments
+    val totalOnlineCollected: Double = 0.0,
+    val totalCodCollected: Double = 0.0   // goodsValue + delivery + service - online
 )
+
+// ---------------------------------------------------------------------------
+// Note Icon Button + Dialog — self-contained, no external file needed
+// ---------------------------------------------------------------------------
+
+@Composable
+fun AdminNoteIconButton(orderId: String, existingNote: String) {
+    var showDialog by remember { mutableStateOf(false) }
+    var localNote by remember(existingNote) { mutableStateOf(existingNote) }
+
+    if (showDialog) {
+        AdminNoteDialog(
+            orderId = orderId,
+            initialNote = localNote,
+            onDismiss = { showDialog = false },
+            onSaved = { saved ->
+                localNote = saved
+                showDialog = false
+            }
+        )
+    }
+
+    IconButton(
+        onClick = { showDialog = true },
+        modifier = Modifier.size(40.dp)
+    ) {
+        Icon(
+            imageVector = if (localNote.isNotBlank()) Icons.Default.NoteAlt else Icons.Default.EditNote,
+            contentDescription = if (localNote.isNotBlank()) "View rider note" else "Add rider note",
+            tint = if (localNote.isNotBlank()) Color(0xFFF59E0B) else Color(0xFF9E9E9E),
+            modifier = Modifier.size(26.dp)   // slightly bigger for admin
+        )
+    }
+}
+
+@Composable
+fun AdminNoteDialog(
+    orderId: String,
+    initialNote: String,
+    onDismiss: () -> Unit,
+    onSaved: (String) -> Unit
+) {
+    var noteText by remember { mutableStateOf(initialNote) }
+    var isSaving by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(16.dp),
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    Icons.Default.NoteAlt,
+                    contentDescription = null,
+                    tint = Color(0xFFF59E0B),
+                    modifier = Modifier.size(24.dp)
+                )
+                Text("Rider Note", fontWeight = FontWeight.Bold)
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "View or edit the rider's note for this order.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.Gray
+                )
+                OutlinedTextField(
+                    value = noteText,
+                    onValueChange = { noteText = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 90.dp),
+                    placeholder = { Text("No note yet...") },
+                    maxLines = 6,
+                    enabled = !isSaving
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    isSaving = true
+                    Firebase.firestore.collection("orders").document(orderId)
+                        .update("note", noteText.trim())
+                        .addOnCompleteListener {
+                            isSaving = false
+                            onSaved(noteText.trim())
+                        }
+                },
+                enabled = !isSaving
+            ) {
+                if (isSaving) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = Color.White
+                    )
+                } else {
+                    Text("Save")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isSaving) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Main Screen
+// ---------------------------------------------------------------------------
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -94,7 +213,6 @@ fun RiderDetailsScreen(
                     return@mapNotNull null
                 }
                 val itemsData = doc.get("items") as? List<Map<String, Any>> ?: emptyList()
-
                 val mappedItems = itemsData.map { itemMap ->
                     RiderOrderItem(
                         itemName = itemMap["itemName"] as? String ?: "Unknown Item",
@@ -105,7 +223,6 @@ fun RiderDetailsScreen(
                         partnerStatus = itemMap["partnerStatus"] as? String
                     )
                 }
-
                 RiderOrderDetail(
                     id = doc.id,
                     restaurantName = doc.getString("restaurantName") ?: "N/A",
@@ -116,30 +233,28 @@ fun RiderDetailsScreen(
                     deliveryCharge = doc.getDouble("deliveryCharge") ?: 0.0,
                     serviceCharge = doc.getDouble("serviceCharge") ?: 0.0,
                     orderStatus = status,
-                    payment = doc.getString("payment") ?: "Online", // NEW: Fetching payment
+                    payment = doc.getString("payment") ?: "Online",
+                    note = doc.getString("note") ?: "",   // <-- fetch note
                     items = mappedItems
                 )
             }
 
         orders = acceptedOrders
 
-        // --- CALCULATION LOGIC UPDATED ---
         val itemsCount = acceptedOrders.sumOf { order -> order.items.sumOf { it.quantity } }
         val deliveryChargeSum = acceptedOrders.sumOf { it.deliveryCharge }
         val serviceChargeSum = acceptedOrders.sumOf { it.serviceCharge }
         val goodsValueSum = acceptedOrders.sumOf { it.totalPrice - it.deliveryCharge - it.serviceCharge }
-
-        // NEW: Calculate Online Collected (Any order that is NOT COD)
-        val onlineCollectedSum = acceptedOrders
-            .filter { it.payment != "COD" }
-            .sumOf { it.totalPrice }
+        val onlineCollectedSum = acceptedOrders.filter { it.payment != "COD" }.sumOf { it.totalPrice }
+        val codCollectedSum = goodsValueSum + deliveryChargeSum + serviceChargeSum - onlineCollectedSum
 
         dailyTotals = DailyTotals(
             totalItems = itemsCount,
             totalGoodsValue = goodsValueSum,
             totalDeliveryCharge = deliveryChargeSum,
             totalServiceCharge = serviceChargeSum,
-            totalOnlineCollected = onlineCollectedSum
+            totalOnlineCollected = onlineCollectedSum,
+            totalCodCollected = codCollectedSum
         )
 
         isLoading = false
@@ -183,13 +298,13 @@ fun RiderDetailsScreen(
                     Spacer(modifier = Modifier.height(8.dp))
                     SummaryCard(totals = dailyTotals)
                     Spacer(modifier = Modifier.height(16.dp))
-                    if(orders.isNotEmpty()){
+                    if (orders.isNotEmpty()) {
                         Text("Order List (${orders.size})", style = MaterialTheme.typography.titleMedium)
                     }
                 }
-                if (orders.isEmpty()){
+                if (orders.isEmpty()) {
                     item {
-                        Box(modifier = Modifier.fillMaxWidth().padding(top = 32.dp), contentAlignment = Alignment.Center){
+                        Box(modifier = Modifier.fillMaxWidth().padding(top = 32.dp), contentAlignment = Alignment.Center) {
                             Text("No orders found for this rider on this day.")
                         }
                     }
@@ -203,11 +318,15 @@ fun RiderDetailsScreen(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Summary Card
+// ---------------------------------------------------------------------------
+
 @Composable
 fun SummaryCard(totals: DailyTotals) {
     Card(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha=0.5f))
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             SummaryRow("Total Items Handled", "${totals.totalItems}")
@@ -218,8 +337,35 @@ fun SummaryCard(totals: DailyTotals) {
             HorizontalDivider()
             SummaryRow("Total Service Charge", "৳${"%.2f".format(totals.totalServiceCharge)}")
             HorizontalDivider()
-            // NEW: Online Collected Row
             SummaryRow("Total Online Collected", "৳${"%.2f".format(totals.totalOnlineCollected)}", highlight = true)
+            HorizontalDivider()
+
+            // COD cash the rider should be holding
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFFE65100).copy(alpha = 0.1f)),
+                shape = MaterialTheme.shapes.small
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    Text(
+                        "COD Cash to Collect",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color(0xFFE65100)
+                    )
+                    Text(
+                        "(Goods + Delivery + Service − Online)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFFE65100).copy(alpha = 0.7f)
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "৳${"%.2f".format(totals.totalCodCollected)}",
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = Color(0xFFE65100)
+                    )
+                }
+            }
         }
     }
 }
@@ -241,19 +387,21 @@ fun SummaryRow(label: String, value: String, highlight: Boolean = false) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Order Detail Card  (note icon added to top row)
+// ---------------------------------------------------------------------------
+
 @Composable
 fun OrderDetailCard(order: RiderOrderDetail) {
-    // State to control the visibility of the payment detail dialog
     var showPaymentDialog by remember { mutableStateOf(false) }
 
     val statusColor = when (order.orderStatus) {
-        "Delivered" -> Color(0xFF1B5E20)
-        "On the way" -> Color(0xFF0D47A1)
-        "Accepted", "Preparing" -> Color(0xFFE65100)
-        else -> MaterialTheme.colorScheme.onSurface
+        "Delivered"            -> Color(0xFF1B5E20)
+        "On the way"           -> Color(0xFF0D47A1)
+        "Accepted", "Preparing"-> Color(0xFFE65100)
+        else                   -> MaterialTheme.colorScheme.onSurface
     }
 
-    // --- Payment Detail Dialog ---
     if (showPaymentDialog) {
         AlertDialog(
             onDismissRequest = { showPaymentDialog = false },
@@ -266,9 +414,7 @@ fun OrderDetailCard(order: RiderOrderDetail) {
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showPaymentDialog = false }) {
-                    Text("OK")
-                }
+                TextButton(onClick = { showPaymentDialog = false }) { Text("OK") }
             }
         )
     }
@@ -278,11 +424,14 @@ fun OrderDetailCard(order: RiderOrderDetail) {
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
+
+            // Top row: ID + payment badge | note icon | status badge
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // Left: order ID + payment badge
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = "ID: ${order.id.takeLast(6).uppercase()}",
@@ -290,24 +439,25 @@ fun OrderDetailCard(order: RiderOrderDetail) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.width(8.dp))
-
-                    // --- Clickable Payment Badge ---
                     Surface(
-                        color = if(order.payment == "COD") Color.Red.copy(alpha = 0.1f) else Color.Blue.copy(alpha = 0.1f),
+                        color = if (order.payment == "COD") Color.Red.copy(alpha = 0.1f) else Color.Blue.copy(alpha = 0.1f),
                         shape = RoundedCornerShape(4.dp),
-                        onClick = { showPaymentDialog = true } // Trigger the dialog
+                        onClick = { showPaymentDialog = true }
                     ) {
                         Text(
-                            // Logic: Show "COD" if it's COD, otherwise just show "Online" on the card
                             text = if (order.payment == "COD") "COD" else "Online",
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
-                            color = if(order.payment == "COD") Color.Red else Color.Blue
+                            color = if (order.payment == "COD") Color.Red else Color.Blue
                         )
                     }
                 }
 
+                // Centre: note icon (slightly bigger for admin)
+                AdminNoteIconButton(orderId = order.id, existingNote = order.note)
+
+                // Right: status badge
                 Text(
                     text = order.orderStatus,
                     fontWeight = FontWeight.Bold,
@@ -351,16 +501,14 @@ fun OrderDetailCard(order: RiderOrderDetail) {
                             } else {
                                 "${item.quantity}x ${item.itemName}"
                             }
-
                             Text(text = displayText, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-
                             if (!item.partnerStatus.isNullOrBlank()) {
                                 Surface(
                                     shape = RoundedCornerShape(4.dp),
                                     color = when (item.partnerStatus) {
                                         "Accepted" -> Color(0xFF0D47A1).copy(alpha = 0.15f)
-                                        "Ready" -> Color(0xFF2E7D32).copy(alpha = 0.15f)
-                                        else -> Color.Gray.copy(alpha = 0.15f)
+                                        "Ready"    -> Color(0xFF2E7D32).copy(alpha = 0.15f)
+                                        else       -> Color.Gray.copy(alpha = 0.15f)
                                     },
                                     modifier = Modifier.padding(top = 4.dp)
                                 ) {
@@ -369,8 +517,8 @@ fun OrderDetailCard(order: RiderOrderDetail) {
                                         style = MaterialTheme.typography.labelSmall,
                                         color = when (item.partnerStatus) {
                                             "Accepted" -> Color(0xFF0D47A1)
-                                            "Ready" -> Color(0xFF2E7D32)
-                                            else -> Color.Gray
+                                            "Ready"    -> Color(0xFF2E7D32)
+                                            else       -> Color.Gray
                                         },
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                                         fontWeight = FontWeight.Bold
@@ -378,7 +526,6 @@ fun OrderDetailCard(order: RiderOrderDetail) {
                                 }
                             }
                         }
-
                         Text(
                             text = "৳${"%.1f".format(item.price * item.quantity)}",
                             style = MaterialTheme.typography.bodyMedium,
@@ -396,13 +543,11 @@ fun OrderDetailCard(order: RiderOrderDetail) {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Optional: Small label indicating the card payment type
                 Text(
-                    text = if(order.payment == "COD") "Cash Collection" else "Paid Online",
+                    text = if (order.payment == "COD") "Cash Collection" else "Paid Online",
                     style = MaterialTheme.typography.labelSmall,
                     color = Color.Gray
                 )
-
                 Row {
                     Text("Total Bill: ", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Text(
