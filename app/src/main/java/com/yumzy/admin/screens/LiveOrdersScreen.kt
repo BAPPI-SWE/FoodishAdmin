@@ -3,6 +3,11 @@ package com.yumzy.admin.screens
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,6 +33,7 @@ import com.google.firebase.Timestamp
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.ktx.firestore
 import com.google.firebase.ktx.Firebase
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.time.Instant
 import java.time.LocalDate
@@ -82,6 +88,13 @@ fun LiveOrdersScreen() {
     // Available filter options
     val allStatuses = listOf("Pending", "Accepted", "Preparing", "On the way", "Delivered", "Rejected", "Cancelled")
     val allSubLocations = remember { mutableStateOf<List<String>>(emptyList()) }
+
+    // Scroll state for the orders list and scroll-to-top FAB
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val coroutineScope = rememberCoroutineScope()
+    val showScrollToTop by remember {
+        derivedStateOf { listState.firstVisibleItemIndex > 3 }
+    }
 
     // Real-time listener
     LaunchedEffect(key1 = Unit) {
@@ -155,10 +168,25 @@ fun LiveOrdersScreen() {
             val searchMatch = if (searchQuery.isBlank()) {
                 true
             } else {
+                val query = searchQuery.trim()
+                val phoneDigitsOnly = order.userPhone.filter { it.isDigit() }
+                val queryDigitsOnly = query.filter { it.isDigit() }
+
+                // Match full/partial phone number
+                val phoneMatch = queryDigitsOnly.isNotEmpty() &&
+                        phoneDigitsOnly.contains(queryDigitsOnly)
+
+                // Match last 4 digits exactly when query is exactly 4 digits
+                val lastFourMatch = queryDigitsOnly.length == 4 &&
+                        phoneDigitsOnly.length >= 4 &&
+                        phoneDigitsOnly.takeLast(4) == queryDigitsOnly
+
                 order.items.any { item ->
-                    item.name.contains(searchQuery, ignoreCase = true)
-                } || order.restaurantName.contains(searchQuery, ignoreCase = true)
-                        || order.userName.contains(searchQuery, ignoreCase = true)
+                    item.name.contains(query, ignoreCase = true)
+                } || order.restaurantName.contains(query, ignoreCase = true)
+                        || order.userName.contains(query, ignoreCase = true)
+                        || phoneMatch
+                        || lastFourMatch
             }
 
             // Date range filter with time
@@ -236,6 +264,23 @@ fun LiveOrdersScreen() {
                     }
                 }
             )
+        },
+        floatingActionButton = {
+            AnimatedVisibility(
+                visible = showScrollToTop,
+                enter = fadeIn() + scaleIn(),
+                exit = fadeOut() + scaleOut()
+            ) {
+                FloatingActionButton(
+                    onClick = {
+                        coroutineScope.launch {
+                            listState.animateScrollToItem(0)
+                        }
+                    }
+                ) {
+                    Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Scroll to top")
+                }
+            }
         }
     ) { paddingValues ->
         Column(
@@ -250,7 +295,7 @@ fun LiveOrdersScreen() {
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 8.dp),
-                placeholder = { Text("Search by food name, restaurant, or customer...") },
+                placeholder = { Text("Search by name, phone, restaurant, or food...") },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Search") },
                 trailingIcon = {
                     if (searchQuery.isNotEmpty()) {
@@ -411,6 +456,7 @@ fun LiveOrdersScreen() {
                 }
             } else {
                 LazyColumn(
+                    state = listState,
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {

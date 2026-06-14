@@ -68,10 +68,12 @@ fun RestaurantAnalyticsScreen(
     var itemStats by remember { mutableStateOf<List<RestaurantItemStats>>(emptyList()) }
     var orderSummary by remember { mutableStateOf(RestaurantOrderSummary(0, 0, 0.0, 0, 0, 0)) }
     var isLoading by remember { mutableStateOf(true) }
-    var selectedDate by remember { mutableStateOf<LocalDate?>(null) }
+    var startDate by remember { mutableStateOf<LocalDate?>(null) }
+    var endDate by remember { mutableStateOf<LocalDate?>(null) }
     var startTime by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var endTime by remember { mutableStateOf<Pair<Int, Int>?>(null) }
-    var showDatePicker by remember { mutableStateOf(false) }
+    var showStartDatePicker by remember { mutableStateOf(false) }
+    var showEndDatePicker by remember { mutableStateOf(false) }
     var showStartTimePicker by remember { mutableStateOf(false) }
     var showEndTimePicker by remember { mutableStateOf(false) }
     var selectedStatus by remember { mutableStateOf<String?>(null) }
@@ -102,15 +104,17 @@ fun RestaurantAnalyticsScreen(
                     }
                 }
 
-                // Apply date filter
-                val dateFilteredOrders = if (selectedDate != null) {
+                // Apply date range filter
+                val dateFilteredOrders = if (startDate != null || endDate != null) {
                     val zoneId = ZoneId.systemDefault()
-                    val startOfDay = selectedDate!!.atStartOfDay(zoneId).toInstant().toEpochMilli()
-                    val endOfDay = selectedDate!!.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli()
+                    val rangeStartMillis = startDate?.atStartOfDay(zoneId)?.toInstant()?.toEpochMilli()
+                    val rangeEndMillis = endDate?.plusDays(1)?.atStartOfDay(zoneId)?.toInstant()?.toEpochMilli()
 
                     allOrders.filter { order ->
                         val orderTime = order.createdAt.toDate().time
-                        orderTime >= startOfDay && orderTime < endOfDay
+                        val afterStart = rangeStartMillis?.let { orderTime >= it } ?: true
+                        val beforeEnd = rangeEndMillis?.let { orderTime < it } ?: true
+                        afterStart && beforeEnd
                     }
                 } else {
                     allOrders
@@ -221,7 +225,7 @@ fun RestaurantAnalyticsScreen(
         }
     }
 
-    LaunchedEffect(selectedDate, startTime, endTime, selectedStatus) {
+    LaunchedEffect(startDate, endDate, startTime, endTime, selectedStatus) {
         fetchRestaurantAnalytics()
     }
 
@@ -264,17 +268,63 @@ fun RestaurantAnalyticsScreen(
                     fontWeight = FontWeight.SemiBold
                 )
 
-                // Date Filter
-                OutlinedButton(
-                    onClick = { showDatePicker = true },
-                    modifier = Modifier.fillMaxWidth()
+                // Date Range Filter
+                Text(
+                    "Date Range",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Default.CalendarToday, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        selectedDate?.format(DateTimeFormatter.ofPattern("dd MMM, yyyy"))
-                            ?: "Select Date (Optional)"
-                    )
+                    OutlinedButton(
+                        onClick = { showStartDatePicker = true },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.CalendarToday, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            startDate?.format(DateTimeFormatter.ofPattern("dd MMM yyyy"))
+                                ?: "Start Date",
+                            fontSize = 12.sp
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { showEndDatePicker = true },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.CalendarToday, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            endDate?.format(DateTimeFormatter.ofPattern("dd MMM yyyy"))
+                                ?: "End Date",
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+
+                // Quick range presets
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TextButton(onClick = {
+                        val today = LocalDate.now()
+                        startDate = today
+                        endDate = today
+                    }) { Text("Today") }
+                    TextButton(onClick = {
+                        val today = LocalDate.now()
+                        startDate = today.minusDays(6)
+                        endDate = today
+                    }) { Text("Last 7 days") }
+                    TextButton(onClick = {
+                        val today = LocalDate.now()
+                        startDate = today.minusDays(29)
+                        endDate = today
+                    }) { Text("Last 30 days") }
                 }
 
                 // Time Range
@@ -336,10 +386,11 @@ fun RestaurantAnalyticsScreen(
                 }
 
                 // Clear Filters
-                if (selectedDate != null || startTime != null || endTime != null || selectedStatus != null) {
+                if (startDate != null || endDate != null || startTime != null || endTime != null || selectedStatus != null) {
                     TextButton(
                         onClick = {
-                            selectedDate = null
+                            startDate = null
+                            endDate = null
                             startTime = null
                             endTime = null
                             selectedStatus = null
@@ -409,25 +460,49 @@ fun RestaurantAnalyticsScreen(
         }
     }
 
-    // Date Picker Dialog
-    if (showDatePicker) {
+    // Date Picker Dialogs (Range)
+    if (showStartDatePicker) {
         val datePickerState = rememberDatePickerState(
-            initialSelectedDateMillis = selectedDate?.atStartOfDay(ZoneId.systemDefault())?.toInstant()?.toEpochMilli()
+            initialSelectedDateMillis = startDate?.atStartOfDay(ZoneId.systemDefault())?.toInstant()?.toEpochMilli()
         )
         DatePickerDialog(
-            onDismissRequest = { showDatePicker = false },
+            onDismissRequest = { showStartDatePicker = false },
             confirmButton = {
                 TextButton(onClick = {
                     datePickerState.selectedDateMillis?.let {
-                        selectedDate = Instant.ofEpochMilli(it)
+                        startDate = Instant.ofEpochMilli(it)
                             .atZone(ZoneId.systemDefault())
                             .toLocalDate()
                     }
-                    showDatePicker = false
+                    showStartDatePicker = false
                 }) { Text("OK") }
             },
             dismissButton = {
-                TextButton(onClick = { showDatePicker = false }) { Text("Cancel") }
+                TextButton(onClick = { showStartDatePicker = false }) { Text("Cancel") }
+            }
+        ) {
+            DatePicker(state = datePickerState)
+        }
+    }
+
+    if (showEndDatePicker) {
+        val datePickerState = rememberDatePickerState(
+            initialSelectedDateMillis = endDate?.atStartOfDay(ZoneId.systemDefault())?.toInstant()?.toEpochMilli()
+        )
+        DatePickerDialog(
+            onDismissRequest = { showEndDatePicker = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    datePickerState.selectedDateMillis?.let {
+                        endDate = Instant.ofEpochMilli(it)
+                            .atZone(ZoneId.systemDefault())
+                            .toLocalDate()
+                    }
+                    showEndDatePicker = false
+                }) { Text("OK") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEndDatePicker = false }) { Text("Cancel") }
             }
         ) {
             DatePicker(state = datePickerState)
