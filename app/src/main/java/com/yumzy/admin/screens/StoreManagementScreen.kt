@@ -74,6 +74,9 @@ fun StoreManagementScreen(navController: NavController) {
     var itemToDelete by remember { mutableStateOf<Any?>(null) }
     var deleteType by remember { mutableStateOf("") } // "shop" or "category"
 
+    // For close-all confirmation
+    var showCloseAllConfirm by remember { mutableStateOf(false) }
+
     fun refreshData() {
         isLoading = true
         coroutineScope.launch {
@@ -140,12 +143,46 @@ fun StoreManagementScreen(navController: NavController) {
         }
     }
 
+    fun closeAllRestaurants() {
+        coroutineScope.launch {
+            try {
+                val db = Firebase.firestore
+                val batch = db.batch()
+                miniRestaurants.forEach { restaurant ->
+                    val ref = db.collection("mini_restaurants").document(restaurant.id)
+                    batch.update(ref, "open", "no")
+                }
+                batch.commit().await()
+                Toast.makeText(context, "All restaurants closed", Toast.LENGTH_SHORT).show()
+                refreshData()
+            } catch (e: Exception) {
+                Toast.makeText(context, "Error closing restaurants: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+
     LaunchedEffect(Unit) {
         refreshData()
     }
 
     Scaffold(
-        topBar = { TopAppBar(title = { Text("Yumzy Store Management") }) },
+        topBar = {
+            TopAppBar(
+                title = { Text("Yumzy Store Management") },
+                actions = {
+                    if (selectedTabIndex == 1) {
+                        IconButton(onClick = { showCloseAllConfirm = true }) {
+                            Icon(
+                                Icons.Default.DoNotDisturb,
+                                contentDescription = "Close All Restaurants",
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            )
+        },
         floatingActionButton = {
             when (selectedTabIndex) {
                 0 -> { // Categories tab
@@ -213,6 +250,31 @@ fun StoreManagementScreen(navController: NavController) {
                     )
                 }
             }
+        }
+
+        // Close All Restaurants Confirmation Dialog
+        if (showCloseAllConfirm) {
+            AlertDialog(
+                onDismissRequest = { showCloseAllConfirm = false },
+                title = { Text("Close All Restaurants?") },
+                text = { Text("This will immediately close all ${miniRestaurants.size} restaurants. Are you sure?") },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            closeAllRestaurants()
+                            showCloseAllConfirm = false
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                    ) {
+                        Text("Close All")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showCloseAllConfirm = false }) {
+                        Text("Cancel")
+                    }
+                }
+            )
         }
 
         // Delete Confirmation Dialog
