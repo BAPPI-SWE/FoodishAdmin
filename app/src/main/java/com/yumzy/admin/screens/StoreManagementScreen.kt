@@ -77,6 +77,10 @@ fun StoreManagementScreen(navController: NavController) {
     // For close-all confirmation
     var showCloseAllConfirm by remember { mutableStateOf(false) }
 
+    // NEW: For bulk location assignment
+    var showBulkLocationDialog by remember { mutableStateOf(false) }
+    var isBulkUpdating by remember { mutableStateOf(false) }
+
     fun refreshData() {
         isLoading = true
         coroutineScope.launch {
@@ -143,6 +147,46 @@ fun StoreManagementScreen(navController: NavController) {
         }
     }
 
+    // NEW: Set the same locations on ALL sub-categories and ALL shops at once
+    fun setLocationsForAll(locations: List<String>) {
+        coroutineScope.launch {
+            isBulkUpdating = true
+            try {
+                val db = Firebase.firestore
+
+                // Collect every document reference that needs updating
+                val allSubCategoryRefs = groupedCategories
+                    .flatMap { it.subCategories }
+                    .map { db.collection("store_sub_categories").document(it.id) }
+
+                val allShopRefs = miniRestaurants
+                    .map { db.collection("mini_restaurants").document(it.id) }
+
+                val allRefs = allSubCategoryRefs + allShopRefs
+
+                // Firestore batches are limited to 500 operations, so chunk them
+                allRefs.chunked(450).forEach { chunk ->
+                    val batch = db.batch()
+                    chunk.forEach { ref ->
+                        batch.update(ref, "availableLocations", locations)
+                    }
+                    batch.commit().await()
+                }
+
+                Toast.makeText(
+                    context,
+                    "Locations updated for ${allSubCategoryRefs.size} categories and ${allShopRefs.size} shops",
+                    Toast.LENGTH_LONG
+                ).show()
+                refreshData()
+            } catch (e: Exception) {
+                Toast.makeText(context, "Error updating locations: ${e.message}", Toast.LENGTH_LONG).show()
+            } finally {
+                isBulkUpdating = false
+            }
+        }
+    }
+
     fun closeAllRestaurants() {
         coroutineScope.launch {
             try {
@@ -171,6 +215,14 @@ fun StoreManagementScreen(navController: NavController) {
             TopAppBar(
                 title = { Text("Yumzy Store Management") },
                 actions = {
+                    // NEW: Bulk location assignment button (visible on both tabs)
+                    IconButton(onClick = { showBulkLocationDialog = true }) {
+                        Icon(
+                            Icons.Default.EditLocationAlt,
+                            contentDescription = "Set Locations For All",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     if (selectedTabIndex == 1) {
                         IconButton(onClick = { showCloseAllConfirm = true }) {
                             Icon(
@@ -250,6 +302,21 @@ fun StoreManagementScreen(navController: NavController) {
                     )
                 }
             }
+        }
+
+        // NEW: Bulk Location Dialog
+        if (showBulkLocationDialog) {
+            BulkLocationDialog(
+                allLocations = allSubLocations,
+                totalCategories = groupedCategories.sumOf { it.subCategories.size },
+                totalShops = miniRestaurants.size,
+                isUpdating = isBulkUpdating,
+                onDismiss = { showBulkLocationDialog = false },
+                onApply = { locations ->
+                    setLocationsForAll(locations)
+                    showBulkLocationDialog = false
+                }
+            )
         }
 
         // Close All Restaurants Confirmation Dialog
@@ -1055,5 +1122,114 @@ fun EditCategoryDialog(
                 }
             }
         }
+    }
+}
+// NEW: Dialog for assigning locations to ALL sub-categories and shops at once
+@Composable
+fun BulkLocationDialog(
+    allLocations: List<String>,
+    totalCategories: Int,
+    totalShops: Int,
+    isUpdating: Boolean,
+    onDismiss: () -> Unit,
+    onApply: (List<String>) -> Unit
+) {
+    var selectedLocations by remember { mutableStateOf<List<String>>(emptyList()) }
+    var showConfirm by remember { mutableStateOf(false) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Card(modifier = Modifier.padding(16.dp)) {
+            Column(
+                modifier = Modifier
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Set Locations For All", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    text = "This will replace the locations of all $totalCategories sub-categories and $totalShops shops.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                MultiSelectDropdown(
+                    label = "Locations",
+                    options = allLocations,
+                    selectedOptions = selectedLocations,
+                    onSelectionChanged = { selectedLocations = it },
+                    showSelectAll = true
+                )
+
+                // Select All / Clear buttons
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { selectedLocations = allLocations },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.DoneAll, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Select All")
+                    }
+                    OutlinedButton(
+                        onClick = { selectedLocations = emptyList() },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Clear, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Clear")
+                    }
+                }
+
+                Text(
+                    text = "${selectedLocations.size} of ${allLocations.size} locations selected",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.Gray
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onDismiss, enabled = !isUpdating) { Text("Cancel") }
+                    Button(
+                        onClick = { showConfirm = true },
+                        enabled = selectedLocations.isNotEmpty() && !isUpdating
+                    ) {
+                        if (isUpdating) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text("Apply To All")
+                    }
+                }
+            }
+        }
+    }
+
+    // Confirmation before overwriting everything
+    if (showConfirm) {
+        AlertDialog(
+            onDismissRequest = { showConfirm = false },
+            title = { Text("Apply To All?") },
+            text = {
+                Text(
+                    "This will OVERWRITE the location list of all $totalCategories sub-categories and $totalShops shops with the ${selectedLocations.size} selected location(s). This cannot be undone. Continue?"
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showConfirm = false
+                    onApply(selectedLocations)
+                }) {
+                    Text("Yes, Apply")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirm = false }) { Text("Cancel") }
+            }
+        )
     }
 }
