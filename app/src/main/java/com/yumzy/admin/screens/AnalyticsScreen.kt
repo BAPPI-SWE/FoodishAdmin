@@ -61,6 +61,7 @@ fun AnalyticsScreen(navController: NavController) {
 
     var riderStats by remember { mutableStateOf<List<RiderDailyStats>>(emptyList()) }
     var restaurantStats by remember { mutableStateOf<List<RestaurantDailyStats>>(emptyList()) }
+    var totalAcceptedOrders by remember { mutableIntStateOf(0) }
     var isLoading by remember { mutableStateOf(false) }
     var selectedTabIndex by remember { mutableIntStateOf(0) }
 
@@ -121,6 +122,8 @@ fun AnalyticsScreen(navController: NavController) {
             )
         }.sortedByDescending { it.totalAssigned }
 
+        totalAcceptedOrders = riderStats.sumOf { it.acceptedCount }
+
         val restaurantOrders = ordersForDay.filter { it.restaurantId != null }.groupBy { it.restaurantId!! }
         restaurantStats = restaurantsMap.map { (restaurantId, restaurantName) ->
             RestaurantDailyStats(
@@ -136,7 +139,24 @@ fun AnalyticsScreen(navController: NavController) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Daily Analytics") },
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("Daily Analytics")
+                        Spacer(Modifier.width(12.dp))
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = totalAcceptedOrders.toString(),
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                },
                 actions = {
                     IconButton(onClick = { showTimeRangePicker = true }) {
                         Icon(Icons.Default.AccessTime, contentDescription = "Select Time Range")

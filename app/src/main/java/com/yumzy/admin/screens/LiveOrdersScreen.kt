@@ -34,6 +34,7 @@ import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.ktx.firestore
 import com.google.firebase.ktx.Firebase
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 import java.text.SimpleDateFormat
 import java.time.Instant
 import java.time.LocalDate
@@ -76,6 +77,11 @@ fun LiveOrdersScreen() {
     var searchQuery by remember { mutableStateOf("") }
     var showFilterDialog by remember { mutableStateOf(false) }
     var showDateFilter by remember { mutableStateOf(false) }
+
+    // Delete-by-date-range states
+    var showDeleteDialog by remember { mutableStateOf(false) }
+    var isDeleting by remember { mutableStateOf(false) }
+    val context = LocalContext.current
 
     // Date range filter
     var startDate by remember { mutableStateOf<LocalDate?>(null) }
@@ -243,6 +249,14 @@ fun LiveOrdersScreen() {
                     }
                 },
                 actions = {
+                    IconButton(onClick = { showDeleteDialog = true }) {
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = "Delete orders by date range",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
+
                     IconButton(onClick = { showDateFilter = true }) {
                         Badge(
                             containerColor = if (startDate != null || endDate != null)
@@ -492,6 +506,242 @@ fun LiveOrdersScreen() {
             onEndTimeSelected = { endTime = it },
             onDismiss = { showDateFilter = false }
         )
+    }
+
+    if (showDeleteDialog) {
+        DeleteByDateRangeDialog(
+            isDeleting = isDeleting,
+            onDismiss = { if (!isDeleting) showDeleteDialog = false },
+            onConfirmDelete = { delStart, delEnd ->
+                isDeleting = true
+                // Build timestamp bounds: start of delStart day .. end of delEnd day
+                val zone = ZoneId.systemDefault()
+                val startInstant = delStart.atStartOfDay(zone).toInstant()
+                // plusDays(1) start-of-day gives an exclusive upper bound covering all of delEnd
+                val endInstantExclusive = delEnd.plusDays(1).atStartOfDay(zone).toInstant()
+
+                val startTs = Timestamp(Date.from(startInstant))
+                val endTs = Timestamp(Date.from(endInstantExclusive))
+
+                coroutineScope.launch {
+                    try {
+                        val db = Firebase.firestore
+                        var totalDeleted = 0
+                        // Page through matching docs and delete in batches (max 500 per batch)
+                        while (true) {
+                            val snapshot = db.collection("orders")
+                                .whereGreaterThanOrEqualTo("createdAt", startTs)
+                                .whereLessThan("createdAt", endTs)
+                                .orderBy("createdAt")
+                                .limit(400)
+                                .get()
+                                .await()
+
+                            if (snapshot.isEmpty) break
+
+                            val batch = db.batch()
+                            snapshot.documents.forEach { batch.delete(it.reference) }
+                            batch.commit().await()
+
+                            totalDeleted += snapshot.size()
+
+                            // Last page reached
+                            if (snapshot.size() < 400) break
+                        }
+
+                        Toast.makeText(
+                            context,
+                            "Deleted $totalDeleted order(s)",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } catch (e: Exception) {
+                        Toast.makeText(
+                            context,
+                            "Delete failed: ${e.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } finally {
+                        isDeleting = false
+                        showDeleteDialog = false
+                    }
+                }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DeleteByDateRangeDialog(
+    isDeleting: Boolean,
+    onDismiss: () -> Unit,
+    onConfirmDelete: (LocalDate, LocalDate) -> Unit
+) {
+    var delStartDate by remember { mutableStateOf<LocalDate?>(null) }
+    var delEndDate by remember { mutableStateOf<LocalDate?>(null) }
+    var showStartPicker by remember { mutableStateOf(false) }
+    var showEndPicker by remember { mutableStateOf(false) }
+    var confirmChecked by remember { mutableStateOf(false) }
+
+    val canDelete = delStartDate != null && delEndDate != null &&
+            !delEndDate!!.isBefore(delStartDate!!) && confirmChecked && !isDeleting
+
+    Dialog(onDismissRequest = onDismiss) {
+        Card(shape = RoundedCornerShape(16.dp)) {
+            Column(
+                modifier = Modifier
+                    .padding(20.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Default.Warning,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "Delete Orders",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                Text(
+                    "This will permanently delete ALL orders created within the selected date range (inclusive). This cannot be undone.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                )
+
+                Spacer(Modifier.height(16.dp))
+
+                OutlinedButton(
+                    onClick = { showStartPicker = true },
+                    enabled = !isDeleting,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.DateRange, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(delStartDate?.toString() ?: "Select Start Date")
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                OutlinedButton(
+                    onClick = { showEndPicker = true },
+                    enabled = !isDeleting,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.DateRange, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(delEndDate?.toString() ?: "Select End Date")
+                }
+
+                if (delStartDate != null && delEndDate != null && delEndDate!!.isBefore(delStartDate!!)) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "End date must be on or after start date.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                Spacer(Modifier.height(16.dp))
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !isDeleting) { confirmChecked = !confirmChecked }
+                ) {
+                    Checkbox(
+                        checked = confirmChecked,
+                        onCheckedChange = { confirmChecked = it },
+                        enabled = !isDeleting
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "I understand this permanently deletes these orders.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+
+                Spacer(Modifier.height(16.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (isDeleting) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Text("Deleting…", style = MaterialTheme.typography.bodyMedium)
+                        Spacer(Modifier.width(12.dp))
+                    }
+
+                    TextButton(onClick = onDismiss, enabled = !isDeleting) {
+                        Text("Cancel")
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    Button(
+                        onClick = { onConfirmDelete(delStartDate!!, delEndDate!!) },
+                        enabled = canDelete,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error
+                        )
+                    ) {
+                        Text("Delete")
+                    }
+                }
+            }
+        }
+    }
+
+    if (showStartPicker) {
+        val datePickerState = rememberDatePickerState(
+            initialSelectedDateMillis = delStartDate?.atStartOfDay(ZoneId.systemDefault())?.toInstant()?.toEpochMilli()
+        )
+        DatePickerDialog(
+            onDismissRequest = { showStartPicker = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    datePickerState.selectedDateMillis?.let {
+                        delStartDate = Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate()
+                    }
+                    showStartPicker = false
+                }) { Text("OK") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showStartPicker = false }) { Text("Cancel") }
+            }
+        ) {
+            DatePicker(state = datePickerState)
+        }
+    }
+
+    if (showEndPicker) {
+        val datePickerState = rememberDatePickerState(
+            initialSelectedDateMillis = delEndDate?.atStartOfDay(ZoneId.systemDefault())?.toInstant()?.toEpochMilli()
+        )
+        DatePickerDialog(
+            onDismissRequest = { showEndPicker = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    datePickerState.selectedDateMillis?.let {
+                        delEndDate = Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate()
+                    }
+                    showEndPicker = false
+                }) { Text("OK") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEndPicker = false }) { Text("Cancel") }
+            }
+        ) {
+            DatePicker(state = datePickerState)
+        }
     }
 }
 

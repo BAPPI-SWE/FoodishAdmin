@@ -396,7 +396,7 @@ fun StoreManagementScreen(navController: NavController) {
                 mainCategories = mainCategories,
                 allLocations = allSubLocations,
                 onDismiss = { showAddEditDialog = false },
-                onSave = { name: String, imageUri: Uri?, parentId: String, locations: List<String>, openStatus: Boolean, password: String, priority: Int ->
+                onSave = { name: String, imageUri: Uri?, parentId: String, locations: List<String>, openStatus: Boolean, password: String, priority: Int, cuisine: String ->
                     coroutineScope.launch {
                         try {
                             // Show loading
@@ -433,7 +433,8 @@ fun StoreManagementScreen(navController: NavController) {
                                 "availableLocations" to locations,
                                 "open" to if (openStatus) "yes" else "no",
                                 "password" to password, // Added Password
-                                "priority" to priority  // Added Priority
+                                "priority" to priority, // Added Priority
+                                "cuisine" to cuisine     // Added Cuisine (type of food)
                             )
 
                             val task = if (restaurantToEdit == null) {
@@ -770,7 +771,7 @@ fun AddEditMiniRestaurantDialog(
     mainCategories: List<MainCategory>,
     allLocations: List<String>,
     onDismiss: () -> Unit,
-    onSave: (String, Uri?, String, List<String>, Boolean, String, Int) -> Unit,
+    onSave: (String, Uri?, String, List<String>, Boolean, String, Int, String) -> Unit,
     onDelete: ((MiniRestaurant) -> Unit)? = null
 ) {
     var name by remember { mutableStateOf(restaurant?.name ?: "") }
@@ -780,6 +781,12 @@ fun AddEditMiniRestaurantDialog(
     // UPDATED: New State variables
     var password by remember { mutableStateOf(restaurant?.password ?: "") }
     var priority by remember { mutableStateOf(restaurant?.priority?.toString() ?: "1") }
+    var cuisine by remember { mutableStateOf(restaurant?.cuisine ?: "") }
+    var cuisineExpanded by remember { mutableStateOf(false) }
+    val cuisineSuggestions = listOf(
+        "fast food", "biryani", "chinese", "bengali", "indian",
+        "pizza", "burger", "coffee", "dessert", "snacks", "beverage"
+    )
 
     var expanded by remember { mutableStateOf(false) }
     var selectedParent by remember { mutableStateOf(mainCategories.find { it.id == restaurant?.parentCategory }) }
@@ -813,6 +820,35 @@ fun AddEditMiniRestaurantDialog(
                     placeholder = { Text("Lower number shows first") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
                 )
+
+                // Cuisine field — what type of food this shop serves
+                ExposedDropdownMenuBox(
+                    expanded = cuisineExpanded,
+                    onExpandedChange = { cuisineExpanded = !cuisineExpanded }
+                ) {
+                    TextField(
+                        value = cuisine,
+                        onValueChange = { cuisine = it },
+                        label = { Text("Cuisine (type of food)") },
+                        placeholder = { Text("e.g. fast food, biryani, coffee") },
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = cuisineExpanded) },
+                        modifier = Modifier.menuAnchor(MenuAnchorType.PrimaryEditable)
+                    )
+                    ExposedDropdownMenu(
+                        expanded = cuisineExpanded,
+                        onDismissRequest = { cuisineExpanded = false }
+                    ) {
+                        cuisineSuggestions.forEach { option ->
+                            DropdownMenuItem(
+                                text = { Text(option) },
+                                onClick = {
+                                    cuisine = option
+                                    cuisineExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
 
                 // Image Picker Field
                 OutlinedCard(
@@ -950,7 +986,7 @@ fun AddEditMiniRestaurantDialog(
                             if (restaurant == null && selectedImageUri == null) {
                                 return@Button
                             }
-                            onSave(name, selectedImageUri, parent.id, selectedLocations, isOpen, password, priority.toIntOrNull() ?: 0)
+                            onSave(name, selectedImageUri, parent.id, selectedLocations, isOpen, password, priority.toIntOrNull() ?: 0, cuisine.trim())
                         }) { Text("Save") }
                     }
                 }

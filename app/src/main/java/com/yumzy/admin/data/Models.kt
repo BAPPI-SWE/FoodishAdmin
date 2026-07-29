@@ -29,7 +29,8 @@ data class MiniRestaurant(
     val parentCategory: String = "",
     val availableLocations: List<String> = emptyList(),
     val password: String = "",
-    val priority: Int = 0
+    val priority: Int = 0,
+    val cuisine: String = "" // Type of food, e.g. "fast food"
 )
 
 // UPDATED: Added priority to StoreItem
