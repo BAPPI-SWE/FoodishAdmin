@@ -106,7 +106,7 @@ fun LiveOrdersScreen() {
     LaunchedEffect(key1 = Unit) {
         Firebase.firestore.collection("orders")
             .orderBy("createdAt", Query.Direction.DESCENDING)
-            .limit(200)
+            .limit(500)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     isLoading = false
