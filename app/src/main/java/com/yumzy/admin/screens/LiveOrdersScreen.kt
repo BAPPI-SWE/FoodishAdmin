@@ -22,15 +22,21 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.ktx.firestore
 import com.google.firebase.ktx.Firebase
 import kotlinx.coroutines.launch
@@ -44,6 +50,7 @@ import java.util.*
 // Enhanced order data class with phone number
 data class AdminOrder(
     val id: String = "",
+    val userId: String = "",
     val restaurantName: String = "",
     val userName: String = "",
     val userPhone: String = "",
@@ -52,6 +59,7 @@ data class AdminOrder(
     val orderStatus: String = "",
     val totalPrice: Double = 0.0,
     val note: String = "",
+    val userNote: String = "",
     val createdAt: Timestamp = Timestamp.now(),
     val items: List<OrderItemDetail> = emptyList()
 )
@@ -70,6 +78,12 @@ data class OrderItemDetail(
 fun LiveOrdersScreen() {
     var allOrders by remember { mutableStateOf<List<AdminOrder>>(emptyList()) }
     var isLoading by remember { mutableStateOf(true) }
+
+    // Shared cache of userId -> verificationStatus so that repeat customers
+    // across many orders in the feed only trigger one Firestore read each,
+    // and changing a badge on one order instantly updates every other order
+    // card from that same customer currently on screen.
+    val userStatusCache = remember { mutableStateMapOf<String, String>() }
 
     // Filter states
     var selectedStatuses by remember { mutableStateOf(setOf<String>()) }
@@ -134,6 +148,7 @@ fun LiveOrdersScreen() {
 
                             AdminOrder(
                                 id = doc.id,
+                                userId = doc.getString("userId") ?: "",
                                 restaurantName = doc.getString("restaurantName") ?: "",
                                 userName = doc.getString("userName") ?: "",
                                 userPhone = doc.getString("userPhone") ?: "",
@@ -142,6 +157,7 @@ fun LiveOrdersScreen() {
                                 orderStatus = doc.getString("orderStatus") ?: "",
                                 totalPrice = doc.getDouble("totalPrice") ?: 0.0,
                                 note = doc.getString("note") ?: "",
+                                userNote = doc.getString("userNote") ?: "",
                                 createdAt = doc.getTimestamp("createdAt") ?: Timestamp.now(),
                                 items = orderItems
                             )
@@ -475,7 +491,7 @@ fun LiveOrdersScreen() {
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     items(filteredOrders) { order ->
-                        EnhancedOrderCard(order = order)
+                        EnhancedOrderCard(order = order, userStatusCache = userStatusCache)
                     }
                 }
             }
@@ -824,6 +840,297 @@ fun LiveNoteDialog(
 }
 
 // ---------------------------------------------------------------------------
+// Customer verification badge feature
+// ---------------------------------------------------------------------------
+// Status lives on the user's doc (users/{userId}.verificationStatus), not on
+// the order, so marking a customer once applies to every order they've ever
+// placed or will place — exactly what shows up on this badge next time.
+
+enum class UserVerificationStatus(val label: String, val color: Color, val icon: ImageVector) {
+    NOT_VERIFIED("Not Verified", Color(0xFF757575), Icons.Default.HelpOutline),
+    VERIFIED("Verified", Color(0xFF2E7D32), Icons.Default.Verified),
+    FAKE("Fake", Color(0xFFE65100), Icons.Default.Block),
+    PROBLEM("Problem", Color(0xFFD32F2F), Icons.Default.ReportProblem);
+
+    companion object {
+        fun fromRaw(raw: String?): UserVerificationStatus =
+            values().firstOrNull { it.label.equals(raw, ignoreCase = true) } ?: NOT_VERIFIED
+    }
+}
+
+@Composable
+fun UserVerificationBadge(userId: String, statusCache: SnapshotStateMap<String, String>) {
+    var showDialog by remember { mutableStateOf(false) }
+
+    // Fetch once per customer and cache it — repeat orders from the same
+    // customer reuse the cached value instead of re-reading Firestore.
+    LaunchedEffect(userId) {
+        if (!statusCache.containsKey(userId)) {
+            try {
+                val snap = Firebase.firestore.collection("users").document(userId).get().await()
+                statusCache[userId] = snap.getString("verificationStatus") ?: ""
+            } catch (e: Exception) {
+                // Leave uncached; a later recomposition (e.g. list refresh) will retry.
+            }
+        }
+    }
+
+    val currentStatus = UserVerificationStatus.fromRaw(statusCache[userId])
+
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = currentStatus.color.copy(alpha = 0.15f),
+        onClick = { showDialog = true }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(currentStatus.icon, contentDescription = null, tint = currentStatus.color, modifier = Modifier.size(14.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(
+                currentStatus.label,
+                color = currentStatus.color,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(Modifier.width(2.dp))
+            Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = currentStatus.color, modifier = Modifier.size(16.dp))
+        }
+    }
+
+    if (showDialog) {
+        UserVerificationDialog(
+            userId = userId,
+            currentStatus = currentStatus,
+            onDismiss = { showDialog = false },
+            onChanged = { newStatus ->
+                statusCache[userId] = newStatus.label
+                showDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+fun UserVerificationDialog(
+    userId: String,
+    currentStatus: UserVerificationStatus,
+    onDismiss: () -> Unit,
+    onChanged: (UserVerificationStatus) -> Unit
+) {
+    var isSaving by remember { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = { if (!isSaving) onDismiss() },
+        shape = RoundedCornerShape(16.dp),
+        title = { Text("Customer Status", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    "This applies to the customer, so it'll show on all their orders.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.Gray
+                )
+                Spacer(Modifier.height(8.dp))
+                UserVerificationStatus.values().forEach { option ->
+                    val isSelected = option == currentStatus
+                    OutlinedButton(
+                        onClick = {
+                            if (!isSelected) {
+                                isSaving = true
+                                Firebase.firestore.collection("users").document(userId)
+                                    .set(mapOf("verificationStatus" to option.label), SetOptions.merge())
+                                    .addOnCompleteListener {
+                                        isSaving = false
+                                        onChanged(option)
+                                    }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        enabled = !isSaving && !isSelected,
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = option.color),
+                        border = BorderStroke(1.dp, if (isSelected) option.color.copy(alpha = 0.3f) else option.color)
+                    ) {
+                        if (isSaving && isSelected) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(option.icon, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (isSelected) "✓ ${option.label} (current)" else option.label,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal
+                        )
+                    }
+                    Spacer(Modifier.height(4.dp))
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !isSaving) { Text("Close") } }
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Customer details dialog — opened by tapping the customer's name
+// ---------------------------------------------------------------------------
+
+@Composable
+fun UserDetailsDialog(userId: String, onDismiss: () -> Unit) {
+    var userData by remember { mutableStateOf<Map<String, Any>?>(null) }
+    var isLoading by remember { mutableStateOf(true) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    val clipboardManager = LocalClipboardManager.current
+    val context = LocalContext.current
+
+    LaunchedEffect(userId) {
+        try {
+            val snap = Firebase.firestore.collection("users").document(userId).get().await()
+            if (snap.exists()) {
+                userData = snap.data
+            } else {
+                errorMessage = "User profile not found."
+            }
+        } catch (e: Exception) {
+            errorMessage = e.localizedMessage ?: "Failed to load user details."
+        } finally {
+            isLoading = false
+        }
+    }
+
+    // Pulls the first non-blank value found under any of the given keys —
+    // profile field names have drifted a bit between app versions (e.g.
+    // "phone" vs "phoneNumber"), so this covers both without guessing wrong.
+    fun field(vararg keys: String): String {
+        val data = userData ?: return "N/A"
+        for (k in keys) {
+            val v = data[k]?.toString()
+            if (!v.isNullOrBlank()) return v
+        }
+        return "N/A"
+    }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp)
+        ) {
+            Column(modifier = Modifier.padding(20.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Customer Details", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Close")
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                when {
+                    isLoading -> {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                            contentAlignment = Alignment.Center
+                        ) { CircularProgressIndicator() }
+                    }
+                    errorMessage != null -> {
+                        Text(errorMessage!!, color = Color(0xFFD32F2F))
+                    }
+                    else -> {
+                        Column {
+                            UserDetailRow(label = "Name", value = field("name"))
+                            UserDetailCopyableRow(
+                                label = "Email",
+                                value = field("email"),
+                                onCopy = { value ->
+                                    clipboardManager.setText(AnnotatedString(value))
+                                    Toast.makeText(context, "Email copied", Toast.LENGTH_SHORT).show()
+                                }
+                            )
+                            UserDetailCopyableRow(
+                                label = "Phone",
+                                value = field("phoneNumber", "phone"),
+                                onCopy = { value ->
+                                    clipboardManager.setText(AnnotatedString(value))
+                                    Toast.makeText(context, "Phone copied", Toast.LENGTH_SHORT).show()
+                                }
+                            )
+                            UserDetailRow(label = "Location", value = field("baseLocation"))
+                            UserDetailRow(label = "Sub-location", value = field("subLocation"))
+                            UserDetailRow(label = "Building", value = field("building"))
+                            UserDetailRow(label = "Floor", value = field("floor"))
+                            UserDetailRow(label = "Room", value = field("room"))
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = onDismiss,
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Close") }
+            }
+        }
+    }
+}
+
+@Composable
+fun UserDetailRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodySmall,
+            color = Color.Gray,
+            modifier = Modifier.width(100.dp)
+        )
+        Text(
+            value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+@Composable
+fun UserDetailCopyableRow(label: String, value: String, onCopy: (String) -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            label,
+            style = MaterialTheme.typography.bodySmall,
+            color = Color.Gray,
+            modifier = Modifier.width(100.dp)
+        )
+        Text(
+            value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.weight(1f)
+        )
+        if (value != "N/A") {
+            IconButton(onClick = { onCopy(value) }, modifier = Modifier.size(32.dp)) {
+                Icon(
+                    Icons.Default.ContentCopy,
+                    contentDescription = "Copy $label",
+                    modifier = Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Status change feature
 // ---------------------------------------------------------------------------
 
@@ -920,7 +1227,7 @@ fun LiveStatusChangeDialog(
 }
 
 @Composable
-fun EnhancedOrderCard(order: AdminOrder) {
+fun EnhancedOrderCard(order: AdminOrder, userStatusCache: SnapshotStateMap<String, String>) {
     val sdf = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()) }
     val context = LocalContext.current
 
@@ -939,6 +1246,12 @@ fun EnhancedOrderCard(order: AdminOrder) {
         shape = RoundedCornerShape(12.dp)
     ) {
         Column(Modifier.padding(16.dp)) {
+            // Customer verification badge — at the very top of the card
+            if (order.userId.isNotBlank()) {
+                UserVerificationBadge(userId = order.userId, statusCache = userStatusCache)
+                Spacer(Modifier.height(8.dp))
+            }
+
             // Header
             Row(
                 Modifier.fillMaxWidth(),
@@ -980,7 +1293,12 @@ fun EnhancedOrderCard(order: AdminOrder) {
             )
             Spacer(Modifier.height(4.dp))
 
-            order.items.forEach { item ->
+            // Item deletion is only allowed while the order is still being
+            // worked on — editing items after it's on the way/delivered/
+            // cancelled/rejected doesn't make sense.
+            val canEditItems = order.orderStatus in listOf("Pending", "Accepted", "Preparing")
+
+            order.items.forEachIndexed { index, item ->
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1029,13 +1347,56 @@ fun EnhancedOrderCard(order: AdminOrder) {
                         }
                     }
 
-                    // Item Price
-                    Text(
-                        "৳${item.price * item.quantity}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    // Item Price + delete button
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "৳${item.price * item.quantity}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (canEditItems) {
+                            DeleteItemButton(order = order, item = item, itemIndex = index)
+                        }
+                    }
+                }
+            }
+
+            // Customer's own note from checkout (e.g. "less spicy, no onions") —
+            // shown directly, same idea as the rider app surfaces it.
+            if (order.userNote.isNotBlank()) {
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color(0xFFFFF3E0),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Icon(
+                            Icons.Default.StickyNote2,
+                            contentDescription = null,
+                            tint = Color(0xFFE65100),
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                "Customer Note",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFFE65100)
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                order.userNote,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF5D4037)
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1044,13 +1405,22 @@ fun EnhancedOrderCard(order: AdminOrder) {
             Spacer(Modifier.height(12.dp))
 
             // Customer Info with Contact Actions
+            var showUserDetails by remember { mutableStateOf(false) }
+            if (showUserDetails && order.userId.isNotBlank()) {
+                UserDetailsDialog(userId = order.userId, onDismiss = { showUserDetails = false })
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    InfoRow(label = "Customer:", value = order.userName)
+                    InfoRow(
+                        label = "Customer:",
+                        value = order.userName,
+                        onClick = if (order.userId.isNotBlank()) { { showUserDetails = true } } else null
+                    )
                     InfoRow(label = "Location:", value = order.userSubLocation)
                     InfoRow(label = "Rider:", value = order.riderName ?: "Not Assigned")
 
@@ -1119,9 +1489,170 @@ fun EnhancedOrderCard(order: AdminOrder) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Delete single item feature
+// ---------------------------------------------------------------------------
+
 @Composable
-fun InfoRow(label: String, value: String) {
-    Row(modifier = Modifier.padding(vertical = 2.dp)) {
+fun DeleteItemButton(order: AdminOrder, item: OrderItemDetail, itemIndex: Int) {
+    var showDialog by remember { mutableStateOf(false) }
+
+    IconButton(
+        onClick = { showDialog = true },
+        modifier = Modifier.size(28.dp).padding(start = 4.dp)
+    ) {
+        Icon(
+            Icons.Default.DeleteOutline,
+            contentDescription = "Remove item",
+            tint = Color(0xFFD32F2F),
+            modifier = Modifier.size(18.dp)
+        )
+    }
+
+    if (showDialog) {
+        DeleteItemConfirmDialog(
+            order = order,
+            item = item,
+            itemIndex = itemIndex,
+            onDismiss = { showDialog = false },
+            onDeleted = { showDialog = false }
+        )
+    }
+}
+
+@Composable
+fun DeleteItemConfirmDialog(
+    order: AdminOrder,
+    item: OrderItemDetail,
+    itemIndex: Int,
+    onDismiss: () -> Unit,
+    onDeleted: () -> Unit
+) {
+    var isDeleting by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    val isLastItem = order.items.size <= 1
+
+    AlertDialog(
+        onDismissRequest = { if (!isDeleting) onDismiss() },
+        shape = RoundedCornerShape(16.dp),
+        icon = { Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = Color(0xFFD32F2F)) },
+        title = { Text("Remove item?", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Remove \"${item.quantity}x ${item.name}\" from this order?")
+                Text(
+                    "৳${item.price * item.quantity} will be deducted from the total.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.Gray
+                )
+                if (isLastItem) {
+                    Spacer(Modifier.height(4.dp))
+                    Surface(
+                        color = Color(0xFFFFF3E0),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            "This is the only item left — removing it will also cancel the order.",
+                            modifier = Modifier.padding(8.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFE65100)
+                        )
+                    }
+                }
+                errorMessage?.let {
+                    Spacer(Modifier.height(2.dp))
+                    Text(it, color = Color(0xFFD32F2F), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    isDeleting = true
+                    errorMessage = null
+                    val db = Firebase.firestore
+                    val docRef = db.collection("orders").document(order.id)
+
+                    fun matches(map: Map<String, Any>): Boolean {
+                        val name = map["itemName"] as? String ?: map["name"] as? String ?: ""
+                        val qty = (map["quantity"] as? Number)?.toInt() ?: -1
+                        val price = (map["itemPrice"] as? Number)?.toDouble()
+                            ?: (map["price"] as? Number)?.toDouble() ?: -1.0
+                        return name == item.name && qty == item.quantity && price == item.price
+                    }
+
+                    // Run as a transaction so two admins removing items on the
+                    // same order at the same time can't clobber each other's
+                    // write — each transaction re-reads the freshest array.
+                    db.runTransaction { transaction ->
+                        val snapshot = transaction.get(docRef)
+                        @Suppress("UNCHECKED_CAST")
+                        val rawItems = (snapshot.get("items") as? List<Map<String, Any>>)
+                            ?.toMutableList() ?: mutableListOf()
+
+                        // Fast path: the item is still at the index we saw it
+                        // at. Fallback: the array shifted (someone else edited
+                        // it concurrently) — find it by matching content instead.
+                        val targetIndex = if (itemIndex < rawItems.size && matches(rawItems[itemIndex])) {
+                            itemIndex
+                        } else {
+                            rawItems.indexOfFirst { matches(it) }
+                        }
+
+                        if (targetIndex == -1) {
+                            // Already removed by someone else — nothing to do.
+                            false
+                        } else {
+                            rawItems.removeAt(targetIndex)
+
+                            val currentTotal = snapshot.getDouble("totalPrice") ?: order.totalPrice
+                            val newTotal = (currentTotal - (item.price * item.quantity)).coerceAtLeast(0.0)
+
+                            transaction.update(docRef, "items", rawItems)
+                            transaction.update(docRef, "totalPrice", newTotal)
+
+                            // Don't leave a zero-item order sitting active.
+                            if (rawItems.isEmpty()) {
+                                transaction.update(docRef, "orderStatus", "Cancelled")
+                            }
+                            true
+                        }
+                    }.addOnSuccessListener { removed ->
+                        isDeleting = false
+                        if (removed) {
+                            onDeleted()
+                        } else {
+                            errorMessage = "This item was already removed."
+                        }
+                    }.addOnFailureListener { e ->
+                        isDeleting = false
+                        errorMessage = e.localizedMessage ?: "Failed to remove item. Try again."
+                    }
+                },
+                enabled = !isDeleting,
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD32F2F))
+            ) {
+                if (isDeleting) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.White)
+                } else {
+                    Text(if (isLastItem) "Remove & Cancel Order" else "Remove")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isDeleting) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+fun InfoRow(label: String, value: String, onClick: (() -> Unit)? = null) {
+    Row(
+        modifier = Modifier
+            .padding(vertical = 2.dp)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+    ) {
         Text(
             label,
             style = MaterialTheme.typography.bodySmall,
@@ -1131,7 +1662,9 @@ fun InfoRow(label: String, value: String) {
         Text(
             value,
             style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Medium
+            fontWeight = FontWeight.Medium,
+            color = if (onClick != null) MaterialTheme.colorScheme.primary else Color.Unspecified,
+            textDecoration = if (onClick != null) TextDecoration.Underline else TextDecoration.None
         )
     }
 }

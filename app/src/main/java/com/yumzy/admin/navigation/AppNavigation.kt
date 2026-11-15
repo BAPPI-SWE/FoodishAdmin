@@ -27,6 +27,7 @@ sealed class Screen(val route: String) {
     object MiniRestaurants : Screen("mini_restaurants")
     object Store : Screen("store")
     object Analytics : Screen("analytics")
+    object Offers : Screen("offers") // NEW: offer cards for the user app's home screen
 
     // UPDATED: Added startTimeMillis and endTimeMillis parameters
     object RiderDetails : Screen("rider_details/{riderId}/{riderName}/{dateMillis}/{startTimeMillis}/{endTimeMillis}") {
@@ -77,6 +78,7 @@ fun AppNavigation() {
         BottomNavItem(Screen.Orders, "Orders", Icons.Default.List),
         BottomNavItem(Screen.MiniRestaurants, "Restaurants", Icons.Default.Restaurant),
         BottomNavItem(Screen.Store, "Store", Icons.Default.ShoppingCart),
+        BottomNavItem(Screen.Offers, "Offers", Icons.Default.LocalOffer),
         BottomNavItem(Screen.Analytics, "Analytics", Icons.Default.Analytics)
     )
 
@@ -107,6 +109,7 @@ fun AppNavigation() {
             composable(Screen.MiniRestaurants.route) { CategoryManagementScreen(navController = navController) }
             composable(Screen.Store.route) { StoreManagementScreen(navController = navController) }
             composable(Screen.Analytics.route) { AnalyticsScreen(navController = navController) }
+            composable(Screen.Offers.route) { PromoCardsScreen() }
 
             // UPDATED: Added startTimeMillis and endTimeMillis arguments
             composable(
