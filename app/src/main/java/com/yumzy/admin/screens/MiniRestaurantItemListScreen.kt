@@ -38,6 +38,7 @@ import com.google.firebase.ktx.Firebase
 import com.yumzy.admin.data.StoreItem
 import com.yumzy.admin.utils.ImageUploadHelper
 import com.yumzy.admin.utils.ImageUploadHelper.ImageType
+import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 
@@ -49,14 +50,16 @@ fun MiniRestaurantItemListScreen(
     navController: NavController
 ) {
     var items by remember { mutableStateOf<List<StoreItem>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(true) }
+    var isLoading by remember { mutableStateOf(true) }      // first load only (full spinner)
+    var isRefreshing by remember { mutableStateOf(false) }  // later refreshes (thin bar, list stays)
+    var updatingIds by remember { mutableStateOf(setOf<String>()) }
     var showDialog by remember { mutableStateOf(false) }
     var itemToEdit by remember { mutableStateOf<StoreItem?>(null) }
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
 
     fun refreshItems() {
-        isLoading = true
+        if (items.isEmpty()) isLoading = true else isRefreshing = true
         coroutineScope.launch {
             try {
                 val result = Firebase.firestore.collection("store_items")
@@ -70,25 +73,43 @@ fun MiniRestaurantItemListScreen(
                 Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
             } finally {
                 isLoading = false
+                isRefreshing = false
             }
         }
     }
 
     fun deleteItem(item: StoreItem) {
+        // Remove from the screen right away; put it back if deleting fails
+        val before = items
+        items = items.filter { it.id != item.id }
         coroutineScope.launch {
             try {
-                // Delete image from storage
-                if (item.imageUrl.isNotBlank()) {
-                    ImageUploadHelper.deleteImage(item.imageUrl)
-                }
-                // Delete from Firestore
                 Firebase.firestore.collection("store_items").document(item.id).delete().await()
-                Toast.makeText(context, "Item deleted successfully", Toast.LENGTH_SHORT).show()
-                refreshItems()
+                if (item.imageUrl.isNotBlank()) {
+                    try { ImageUploadHelper.deleteImage(item.imageUrl) } catch (_: Exception) { }
+                }
+                Toast.makeText(context, "Item deleted", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
+                items = before
                 Toast.makeText(context, "Error deleting item: ${e.message}", Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    // Stock switch flips instantly; flips back only if saving fails
+    fun setStock(item: StoreItem, inStock: Boolean) {
+        val stockValue = if (inStock) "yes" else "no"
+        val old = item.stock
+        items = items.map { if (it.id == item.id) it.copy(stock = stockValue) else it }
+        updatingIds = updatingIds + item.id
+        Firebase.firestore.collection("store_items").document(item.id)
+            .update("stock", stockValue)
+            .addOnSuccessListener { updatingIds = updatingIds - item.id }
+            .addOnFailureListener { e ->
+                updatingIds = updatingIds - item.id
+                items = items.map { if (it.id == item.id) it.copy(stock = old) else it }
+                Toast.makeText(context, "Could not update stock: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
     }
 
     LaunchedEffect(Unit) {
@@ -118,12 +139,19 @@ fun MiniRestaurantItemListScreen(
         if (isLoading) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         } else {
+            if (isRefreshing) {
+                LinearProgressIndicator(
+                    Modifier
+                        .padding(paddingValues)
+                        .fillMaxWidth()
+                )
+            }
             LazyColumn(
                 modifier = Modifier.padding(paddingValues),
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                items(items) { item ->
+                items(items, key = { it.id }) { item ->
                     AdminStoreItemCard(
                         item = item,
                         onEditClick = {
@@ -133,12 +161,7 @@ fun MiniRestaurantItemListScreen(
                         onDeleteClick = {
                             deleteItem(item)
                         },
-                        onStockChange = { newStockStatus ->
-                            val stockValue = if (newStockStatus) "yes" else "no"
-                            Firebase.firestore.collection("store_items").document(item.id)
-                                .update("stock", stockValue)
-                                .addOnSuccessListener { refreshItems() }
-                        }
+                        onStockChange = { newStockStatus -> setStock(item, newStockStatus) }
                     )
                 }
             }
@@ -149,16 +172,18 @@ fun MiniRestaurantItemListScreen(
                 item = itemToEdit,
                 onDismiss = { showDialog = false },
                 onSave = { itemData, imageUri ->
+                    val editing = itemToEdit
                     coroutineScope.launch {
+                        isRefreshing = true
                         try {
-                            Toast.makeText(context, "Uploading...", Toast.LENGTH_SHORT).show()
+                            if (imageUri != null) Toast.makeText(context, "Uploading...", Toast.LENGTH_SHORT).show()
 
                             // Upload image if provided with resizing
                             val imageUrl = if (imageUri != null) {
-                                if (itemToEdit != null) {
+                                if (editing != null) {
                                     ImageUploadHelper.replaceImage(
                                         context = context,
-                                        oldImageUrl = itemToEdit?.imageUrl,
+                                        oldImageUrl = editing.imageUrl,
                                         newImageUri = imageUri,
                                         folder = "store_items",
                                         imageType = ImageType.STORE_ITEM
@@ -172,22 +197,23 @@ fun MiniRestaurantItemListScreen(
                                     )
                                 }
                             } else {
-                                itemToEdit?.imageUrl ?: ""
+                                editing?.imageUrl ?: ""
                             }
 
                             // Add image URL to item data
                             itemData["imageUrl"] = imageUrl
 
-                            val task = if (itemToEdit == null) {
-                                Firebase.firestore.collection("store_items").add(itemData)
+                            if (editing == null) {
+                                Firebase.firestore.collection("store_items").add(itemData).await()
                             } else {
-                                Firebase.firestore.collection("store_items").document(itemToEdit!!.id).set(itemData)
+                                // merge = keep fields this form does not show (e.g. item discount)
+                                Firebase.firestore.collection("store_items").document(editing.id)
+                                    .set(itemData, SetOptions.merge()).await()
                             }
-
-                            task.await()
                             Toast.makeText(context, "Item Saved!", Toast.LENGTH_SHORT).show()
-                            refreshItems()
+                            refreshItems() // quiet refresh: the list stays on screen
                         } catch (e: Exception) {
+                            isRefreshing = false
                             Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_LONG).show()
                         }
                     }

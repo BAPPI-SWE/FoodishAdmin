@@ -39,6 +39,10 @@ import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.ktx.firestore
 import com.google.firebase.ktx.Firebase
+import com.yumzy.admin.data.AdminLocation
+import com.yumzy.admin.data.LocationRepository
+import com.yumzy.admin.data.areaToDistrict
+import com.yumzy.admin.data.districts
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import java.text.SimpleDateFormat
@@ -90,6 +94,15 @@ fun LiveOrdersScreen() {
     var selectedSubLocations by remember { mutableStateOf(setOf<String>()) }
     var searchQuery by remember { mutableStateOf("") }
     var showFilterDialog by remember { mutableStateOf(false) }
+
+    // District filter (Dhaka / Faridpur …). An order's district comes from its area.
+    var selectedDistrict by remember { mutableStateOf<String?>(null) }
+    var orderLocations by remember { mutableStateOf<List<AdminLocation>>(emptyList()) }
+    LaunchedEffect(Unit) {
+        orderLocations = try { LocationRepository.loadAll() } catch (e: Exception) { emptyList() }
+    }
+    val orderDistricts = orderLocations.districts()
+    val areaDistrictMap = remember(orderLocations) { orderLocations.areaToDistrict() }
     var showDateFilter by remember { mutableStateOf(false) }
 
     // Delete-by-date-range states
@@ -178,8 +191,11 @@ fun LiveOrdersScreen() {
     }
 
     // Apply filters
-    val filteredOrders = remember(allOrders, selectedStatuses, selectedSubLocations, searchQuery, startDate, endDate, startTime, endTime) {
+    val filteredOrders = remember(allOrders, selectedStatuses, selectedSubLocations, searchQuery, startDate, endDate, startTime, endTime, selectedDistrict, areaDistrictMap) {
         allOrders.filter { order ->
+            // District filter
+            val districtMatch = selectedDistrict == null || areaDistrictMap[order.userSubLocation] == selectedDistrict
+
             // Status filter
             val statusMatch = selectedStatuses.isEmpty() || selectedStatuses.contains(order.orderStatus)
 
@@ -243,7 +259,7 @@ fun LiveOrdersScreen() {
                 afterStart && beforeEnd && timeMatch
             }
 
-            statusMatch && locationMatch && searchMatch && dateTimeMatch
+            districtMatch && statusMatch && locationMatch && searchMatch && dateTimeMatch
         }
     }
 
@@ -337,6 +353,14 @@ fun LiveOrdersScreen() {
                 singleLine = true,
                 shape = RoundedCornerShape(12.dp)
             )
+
+            if (orderDistricts.size > 1) {
+                DistrictFilterRow(
+                    districts = orderDistricts,
+                    selected = selectedDistrict,
+                    onSelected = { selectedDistrict = it }
+                )
+            }
 
             // Active filters display
             if (selectedStatuses.isNotEmpty()) {
@@ -441,11 +465,12 @@ fun LiveOrdersScreen() {
                 }
             }
 
-            if (activeFilterCount > 0 || searchQuery.isNotEmpty()) {
+            if (activeFilterCount > 0 || searchQuery.isNotEmpty() || selectedDistrict != null) {
                 TextButton(
                     onClick = {
                         selectedStatuses = setOf()
                         selectedSubLocations = setOf()
+                        selectedDistrict = null
                         searchQuery = ""
                         startDate = null
                         endDate = null

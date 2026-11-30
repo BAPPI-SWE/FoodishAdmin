@@ -24,6 +24,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.material3.MenuAnchorType
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -50,7 +51,13 @@ import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.ktx.firestore
 import com.google.firebase.ktx.Firebase
 import com.google.firebase.storage.ktx.storage
-import com.yumzy.admin.components.MultiSelectDropdown
+import com.yumzy.admin.components.LocationPickerField
+import com.yumzy.admin.data.AdminLocation
+import com.yumzy.admin.data.LocationRepository
+import com.yumzy.admin.data.allAreas
+import com.yumzy.admin.data.areasInDistrict
+import com.yumzy.admin.data.districts
+import com.yumzy.admin.data.districtsOf
 import com.yumzy.admin.utils.ImageUploadHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -95,7 +102,9 @@ private data class PromoCard(
     val restaurantName: String,
     val restaurantType: String, // "MINI" = mini_restaurants, "MAIN" = restaurants
     val priority: Int,
-    val active: Boolean
+    val active: Boolean,
+    // Areas where the card shows. Empty = everywhere (old cards have no field = everywhere).
+    val availableLocations: List<String> = emptyList()
 )
 
 private data class OfferBanner(
@@ -107,7 +116,12 @@ private data class OfferBanner(
 )
 
 // One entry in the "Restaurant / shop" dropdown.
-private data class ShopOption(val id: String, val name: String, val type: String)
+private data class ShopOption(
+    val id: String,
+    val name: String,
+    val type: String,
+    val areas: List<String> = emptyList() // where this shop delivers
+)
 
 private fun shopLabel(shop: ShopOption): String =
     if (shop.type == "MAIN") "${shop.name} (pre-order restaurant)" else shop.name
@@ -118,8 +132,15 @@ private fun shopLabel(shop: ShopOption): String =
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PromoCardsScreen() {
-    var selectedTabIndex by remember { mutableIntStateOf(0) }
+    var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
     val tabs = listOf("Offer Cards", "Banners")
+    var locations by remember { mutableStateOf<List<AdminLocation>>(emptyList()) }
+    var districtFilter by rememberSaveable { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        locations = try { LocationRepository.loadAll() } catch (e: Exception) { emptyList() }
+    }
+    val districts = locations.districts()
 
     Scaffold(
         topBar = {
@@ -140,9 +161,16 @@ fun PromoCardsScreen() {
                     )
                 }
             }
+            if (districts.size > 1) {
+                DistrictFilterRow(
+                    districts = districts,
+                    selected = districtFilter,
+                    onSelected = { districtFilter = it }
+                )
+            }
             when (selectedTabIndex) {
-                0 -> PromoCardsTab()
-                1 -> OfferBannersTab()
+                0 -> PromoCardsTab(locations = locations, districtFilter = districtFilter)
+                1 -> OfferBannersTab(locations = locations, districtFilter = districtFilter)
             }
         }
     }
@@ -152,10 +180,11 @@ fun PromoCardsScreen() {
 // TAB 1: OFFER CARDS
 // ═════════════════════════════════════════════════════════════════════════
 @Composable
-private fun PromoCardsTab() {
+private fun PromoCardsTab(locations: List<AdminLocation>, districtFilter: String?) {
     var cards by remember { mutableStateOf<List<PromoCard>>(emptyList()) }
     var shops by remember { mutableStateOf<List<ShopOption>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(true) }
+    var isLoading by remember { mutableStateOf(true) }      // first load only
+    var isRefreshing by remember { mutableStateOf(false) }  // quiet refresh, list stays
 
     var showEditor by remember { mutableStateOf(false) }
     var cardToEdit by remember { mutableStateOf<PromoCard?>(null) }
@@ -165,7 +194,7 @@ private fun PromoCardsTab() {
     val context = LocalContext.current
 
     fun refreshData() {
-        isLoading = true
+        if (cards.isEmpty()) isLoading = true else isRefreshing = true
         coroutineScope.launch {
             try {
                 val db = Firebase.firestore
@@ -180,7 +209,9 @@ private fun PromoCardsTab() {
                         restaurantName = doc.get("restaurantName") as? String ?: "",
                         restaurantType = doc.get("restaurantType") as? String ?: "MINI",
                         priority = (doc.get("priority") as? Number)?.toInt() ?: 0,
-                        active = doc.get("active") as? Boolean ?: true
+                        active = doc.get("active") as? Boolean ?: true,
+                        availableLocations = (doc.get("availableLocations") as? List<*>)
+                            ?.mapNotNull { it?.toString() } ?: emptyList()
                     )
                 }.sortedWith(compareBy<PromoCard> { it.priority }.thenBy { it.restaurantName })
 
@@ -188,13 +219,23 @@ private fun PromoCardsTab() {
                 val options = mutableListOf<ShopOption>()
                 val miniResSnapshot = db.collection("mini_restaurants").get().await()
                 miniResSnapshot.documents.forEach { doc ->
-                    options.add(ShopOption(doc.id, doc.get("name") as? String ?: "Unnamed shop", "MINI"))
+                    options.add(
+                        ShopOption(
+                            doc.id, doc.get("name") as? String ?: "Unnamed shop", "MINI",
+                            (doc.get("availableLocations") as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList()
+                        )
+                    )
                 }
                 try {
                     // The older "restaurants" collection (pre-order restaurants) is optional.
                     val mainResSnapshot = db.collection("restaurants").get().await()
                     mainResSnapshot.documents.forEach { doc ->
-                        options.add(ShopOption(doc.id, doc.get("name") as? String ?: "Unnamed restaurant", "MAIN"))
+                        options.add(
+                            ShopOption(
+                                doc.id, doc.get("name") as? String ?: "Unnamed restaurant", "MAIN",
+                                (doc.get("deliveryLocations") as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList()
+                            )
+                        )
                     }
                 } catch (e: Exception) {
                     // Not readable or not used: the dropdown simply shows the shops only.
@@ -204,20 +245,24 @@ private fun PromoCardsTab() {
                 Toast.makeText(context, "Error loading offer cards: ${e.message}", Toast.LENGTH_LONG).show()
             } finally {
                 isLoading = false
+                isRefreshing = false
             }
         }
     }
 
     fun deleteCard(card: PromoCard) {
+        // Remove from the screen now; put it back if deleting fails
+        val before = cards
+        cards = cards.filter { it.id != card.id }
         coroutineScope.launch {
             try {
-                if (card.imageUrl.isNotBlank()) {
-                    ImageUploadHelper.deleteImage(card.imageUrl)
-                }
                 Firebase.firestore.collection(PROMO_COLLECTION).document(card.id).delete().await()
+                if (card.imageUrl.isNotBlank()) {
+                    try { ImageUploadHelper.deleteImage(card.imageUrl) } catch (_: Exception) { }
+                }
                 Toast.makeText(context, "Offer card deleted", Toast.LENGTH_SHORT).show()
-                refreshData()
             } catch (e: Exception) {
+                cards = before
                 Toast.makeText(context, "Error deleting card: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
@@ -229,9 +274,15 @@ private fun PromoCardsTab() {
         Firebase.firestore.collection(PROMO_COLLECTION).document(card.id)
             .update("active", isActive)
             .addOnFailureListener { e ->
+                cards = cards.map { if (it.id == card.id) it.copy(active = card.active) else it }
                 Toast.makeText(context, "Could not update: ${e.message}", Toast.LENGTH_LONG).show()
-                refreshData()
             }
+    }
+
+    // District filter: cards for "everywhere" show under every district
+    val shownCards = cards.filter { c ->
+        districtFilter == null || c.availableLocations.isEmpty() ||
+                districtFilter in locations.districtsOf(c.availableLocations)
     }
 
     LaunchedEffect(Unit) {
@@ -239,6 +290,9 @@ private fun PromoCardsTab() {
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
+        if (isRefreshing) {
+            LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
+        }
         if (isLoading) {
             CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
         } else {
@@ -251,7 +305,8 @@ private fun PromoCardsTab() {
                     HelpCard(
                         title = "Offer cards (small cards row)",
                         body = "• ${cards.size} cards, ${cards.count { it.active }} showing in the app.\n" +
-                                "• Cards show in a scrolling row at the top of the user app, for every location.\n" +
+                                "• Each card can show everywhere or only in selected areas. " +
+                                "Guests (not logged in) see every card.\n" +
                                 "• Tapping a card opens the restaurant you select here.\n" +
                                 "• Lower priority number shows first. The home screen shows the first 6 cards, " +
                                 "the rest appear under \"See all offers\".\n" +
@@ -262,12 +317,14 @@ private fun PromoCardsTab() {
                     )
                 }
 
-                if (cards.isEmpty()) {
-                    item { EmptyListMessage("No offer cards yet. Tap + to add the first one.") }
+                if (shownCards.isEmpty()) {
+                    item { EmptyListMessage(if (cards.isEmpty()) "No offer cards yet. Tap + to add the first one." else "No offer cards for this district.") }
                 } else {
-                    items(cards) { card ->
+                    items(shownCards, key = { it.id }) { card ->
                         PromoCardAdminRow(
                             card = card,
+                            locationText = if (card.availableLocations.isEmpty()) "Everywhere"
+                            else locationBadge(locations, card.availableLocations),
                             onEditClick = {
                                 cardToEdit = card
                                 showEditor = true
@@ -298,6 +355,7 @@ private fun PromoCardsTab() {
         PromoCardEditorDialog(
             card = cardToEdit,
             shops = shops,
+            locations = locations,
             onDismiss = { showEditor = false },
             onSaved = {
                 showEditor = false
@@ -330,6 +388,7 @@ private fun PromoCardsTab() {
 @Composable
 private fun PromoCardAdminRow(
     card: PromoCard,
+    locationText: String,
     onEditClick: () -> Unit,
     onDeleteClick: () -> Unit,
     onActiveChange: (Boolean) -> Unit
@@ -365,9 +424,11 @@ private fun PromoCardAdminRow(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "Priority: ${card.priority}",
+                    text = "Priority: ${card.priority} · $locationText",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Color.Gray
+                    color = Color.Gray,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
                 ActiveStatusText(isActive = card.active)
                 EditDeleteButtons(onEditClick = onEditClick, onDeleteClick = onDeleteClick)
@@ -381,10 +442,10 @@ private fun PromoCardAdminRow(
 // TAB 2: BANNERS  (the wide slider, "offers" collection)
 // ═════════════════════════════════════════════════════════════════════════
 @Composable
-private fun OfferBannersTab() {
+private fun OfferBannersTab(locations: List<AdminLocation>, districtFilter: String?) {
     var banners by remember { mutableStateOf<List<OfferBanner>>(emptyList()) }
-    var allLocations by remember { mutableStateOf<List<String>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(true) }
+    var isLoading by remember { mutableStateOf(true) }      // first load only
+    var isRefreshing by remember { mutableStateOf(false) }  // quiet refresh, list stays
 
     var showEditor by remember { mutableStateOf(false) }
     var bannerToEdit by remember { mutableStateOf<OfferBanner?>(null) }
@@ -394,7 +455,7 @@ private fun OfferBannersTab() {
     val context = LocalContext.current
 
     fun refreshData() {
-        isLoading = true
+        if (banners.isEmpty()) isLoading = true else isRefreshing = true
         coroutineScope.launch {
             try {
                 val db = Firebase.firestore
@@ -411,30 +472,27 @@ private fun OfferBannersTab() {
                         active = doc.get("active") as? Boolean ?: true
                     )
                 }.sortedBy { it.priority }
-
-                // Every delivery location, for the location picker (same source as Store Management)
-                val locationSnapshot = db.collection("locations").get().await()
-                allLocations = locationSnapshot.documents.flatMap { doc ->
-                    (doc.get("subLocations") as? List<*>)?.filterIsInstance<String>() ?: emptyList()
-                }.distinct()
             } catch (e: Exception) {
                 Toast.makeText(context, "Error loading banners: ${e.message}", Toast.LENGTH_LONG).show()
             } finally {
                 isLoading = false
+                isRefreshing = false
             }
         }
     }
 
     fun deleteBanner(banner: OfferBanner) {
+        val before = banners
+        banners = banners.filter { it.id != banner.id }
         coroutineScope.launch {
             try {
-                if (banner.imageUrl.isNotBlank()) {
-                    ImageUploadHelper.deleteImage(banner.imageUrl)
-                }
                 Firebase.firestore.collection(BANNER_COLLECTION).document(banner.id).delete().await()
+                if (banner.imageUrl.isNotBlank()) {
+                    try { ImageUploadHelper.deleteImage(banner.imageUrl) } catch (_: Exception) { }
+                }
                 Toast.makeText(context, "Banner deleted", Toast.LENGTH_SHORT).show()
-                refreshData()
             } catch (e: Exception) {
+                banners = before
                 Toast.makeText(context, "Error deleting banner: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
@@ -445,8 +503,8 @@ private fun OfferBannersTab() {
         Firebase.firestore.collection(BANNER_COLLECTION).document(banner.id)
             .update("active", isActive)
             .addOnFailureListener { e ->
+                banners = banners.map { if (it.id == banner.id) it.copy(active = banner.active) else it }
                 Toast.makeText(context, "Could not update: ${e.message}", Toast.LENGTH_LONG).show()
-                refreshData()
             }
     }
 
@@ -454,7 +512,15 @@ private fun OfferBannersTab() {
         refreshData()
     }
 
+    val allAreaCount = locations.sumOf { it.areas.size }
+    val shownBanners = banners.filter { b ->
+        districtFilter == null || districtFilter in locations.districtsOf(b.availableLocations)
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
+        if (isRefreshing) {
+            LinearProgressIndicator(Modifier.fillMaxWidth().align(Alignment.TopCenter))
+        }
         if (isLoading) {
             CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
         } else {
@@ -475,13 +541,17 @@ private fun OfferBannersTab() {
                     )
                 }
 
-                if (banners.isEmpty()) {
-                    item { EmptyListMessage("No banners yet. Tap + to add the first one.") }
+                if (shownBanners.isEmpty()) {
+                    item { EmptyListMessage(if (banners.isEmpty()) "No banners yet. Tap + to add the first one." else "No banners for this district.") }
                 } else {
-                    items(banners) { banner ->
+                    items(shownBanners, key = { it.id }) { banner ->
                         OfferBannerAdminRow(
                             banner = banner,
-                            totalLocations = allLocations.size,
+                            locationText = when {
+                                banner.availableLocations.isEmpty() -> "No location selected (not showing)"
+                                allAreaCount > 0 && banner.availableLocations.toSet().containsAll(locations.flatMap { it.areaNames }) -> "All areas"
+                                else -> locationBadge(locations, banner.availableLocations)
+                            },
                             onEditClick = {
                                 bannerToEdit = banner
                                 showEditor = true
@@ -511,7 +581,8 @@ private fun OfferBannersTab() {
     if (showEditor) {
         OfferBannerEditorDialog(
             banner = bannerToEdit,
-            allLocations = allLocations,
+            locations = locations,
+            defaultAreas = if (districtFilter == null) locations.allAreas() else locations.areasInDistrict(districtFilter),
             onDismiss = { showEditor = false },
             onSaved = {
                 showEditor = false
@@ -544,7 +615,7 @@ private fun OfferBannersTab() {
 @Composable
 private fun OfferBannerAdminRow(
     banner: OfferBanner,
-    totalLocations: Int,
+    locationText: String,
     onEditClick: () -> Unit,
     onDeleteClick: () -> Unit,
     onActiveChange: (Boolean) -> Unit
@@ -568,11 +639,6 @@ private fun OfferBannerAdminRow(
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
-                    val locationText = when {
-                        banner.availableLocations.isEmpty() -> "No location selected (not showing)"
-                        totalLocations > 0 && banner.availableLocations.size >= totalLocations -> "All locations"
-                        else -> "${banner.availableLocations.size} locations"
-                    }
                     Text(
                         text = locationText,
                         style = MaterialTheme.typography.titleSmall,
@@ -742,6 +808,7 @@ private fun ActiveSwitchRow(isActive: Boolean, onChange: (Boolean) -> Unit) {
 private fun PromoCardEditorDialog(
     card: PromoCard?, // null = new card
     shops: List<ShopOption>,
+    locations: List<AdminLocation>,
     onDismiss: () -> Unit,
     onSaved: () -> Unit
 ) {
@@ -759,6 +826,10 @@ private fun PromoCardEditorDialog(
     var isActive by remember { mutableStateOf(card?.active ?: true) }
     var isSaving by remember { mutableStateOf(false) }
 
+    // Where the card shows. Old cards (no field) = everywhere.
+    var showEverywhere by remember { mutableStateOf(card != null && card.availableLocations.isEmpty()) }
+    var selectedAreas by remember { mutableStateOf(card?.availableLocations ?: emptyList()) }
+
     // The newly picked photo (empty = keep the current image when editing)
     val pickedImage = remember { PickedImageState() }
     val pickImage = rememberImagePicker(pickedImage)
@@ -774,6 +845,11 @@ private fun PromoCardEditorDialog(
             Toast.makeText(context, "Please choose an image.", Toast.LENGTH_SHORT).show()
             return
         }
+        if (!showEverywhere && selectedAreas.isEmpty()) {
+            Toast.makeText(context, "Choose areas, or select \"Everywhere\".", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val areasToSave = if (showEverywhere) emptyList() else selectedAreas
 
         // Read the crop position now, on the main thread
         val cropScale = pickedImage.crop.scale
@@ -808,7 +884,9 @@ private fun PromoCardEditorDialog(
                     "restaurantName" to shop.name,
                     "restaurantType" to shop.type,
                     "priority" to (priority.toIntOrNull() ?: 0),
-                    "active" to isActive
+                    "active" to isActive,
+                    // Empty list = shows everywhere (the user app treats it like old cards)
+                    "availableLocations" to areasToSave
                 )
 
                 val collection = Firebase.firestore.collection(PROMO_COLLECTION)
@@ -898,6 +976,11 @@ private fun PromoCardEditorDialog(
                                     onClick = {
                                         selectedShop = shop
                                         shopMenuExpanded = false
+                                        // New card: start with the areas this shop delivers to
+                                        if (card == null && shop.areas.isNotEmpty()) {
+                                            selectedAreas = shop.areas
+                                            showEverywhere = false
+                                        }
                                     }
                                 )
                             }
@@ -905,6 +988,46 @@ private fun PromoCardEditorDialog(
                     }
                     Text(
                         "When a user taps this card, the app opens this restaurant.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.Gray
+                    )
+
+                    // Where to show the card
+                    Text("Show this card to", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = showEverywhere, onClick = { showEverywhere = true })
+                        Text("Everywhere (all areas)", modifier = Modifier.clickable { showEverywhere = true })
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = !showEverywhere, onClick = { showEverywhere = false })
+                        Text("Only selected areas", modifier = Modifier.clickable { showEverywhere = false })
+                    }
+                    if (!showEverywhere) {
+                        LocationPickerField(
+                            label = "Areas",
+                            locations = locations,
+                            selected = selectedAreas,
+                            onSelectionChanged = { selectedAreas = it },
+                            isError = selectedAreas.isEmpty()
+                        )
+                        val shopAreas = selectedShop?.areas.orEmpty()
+                        if (shopAreas.isNotEmpty()) {
+                            TextButton(onClick = { selectedAreas = shopAreas }) {
+                                Text("Use the shop's ${shopAreas.size} delivery areas")
+                            }
+                            val notServed = selectedAreas.filter { it !in shopAreas }
+                            if (notServed.isNotEmpty()) {
+                                Text(
+                                    "Note: this shop does not deliver to ${notServed.size} of the selected area(s): " +
+                                            notServed.take(5).joinToString() + if (notServed.size > 5) "…" else "",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        "Guests (not logged in) see every card. Logged-in users see the card only if their area is selected.",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.Gray
                     )
@@ -923,25 +1046,22 @@ private fun PromoCardEditorDialog(
 @Composable
 private fun OfferBannerEditorDialog(
     banner: OfferBanner?, // null = new banner
-    allLocations: List<String>,
+    locations: List<AdminLocation>,
+    defaultAreas: List<String>,
     onDismiss: () -> Unit,
     onSaved: () -> Unit
 ) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
 
-    // A new banner starts with every location selected.
+    // A new banner starts with the areas of the district you are viewing (or all areas).
     var selectedLocations by remember {
-        mutableStateOf(banner?.availableLocations ?: allLocations)
+        mutableStateOf(banner?.availableLocations ?: defaultAreas)
     }
     var priority by remember { mutableStateOf(banner?.priority?.toString() ?: "1") }
     var isActive by remember { mutableStateOf(banner?.active ?: true) }
     var isSaving by remember { mutableStateOf(false) }
 
-    // Locations saved on the banner that are no longer in the "locations" list stay selectable.
-    val locationOptions = remember(allLocations, banner) {
-        (allLocations + (banner?.availableLocations ?: emptyList())).distinct()
-    }
 
     val pickedImage = remember { PickedImageState() }
     val pickImage = rememberImagePicker(pickedImage)
@@ -1048,18 +1168,18 @@ private fun OfferBannerEditorDialog(
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     // Locations
-                    MultiSelectDropdown(
-                        label = "Show in these locations",
-                        options = locationOptions,
-                        selectedOptions = selectedLocations,
+                    LocationPickerField(
+                        label = "Show in these areas",
+                        locations = locations,
+                        selected = selectedLocations,
                         onSelectionChanged = { selectedLocations = it },
-                        showSelectAll = true
+                        isError = selectedLocations.isEmpty()
                     )
                     Text(
-                        text = when {
-                            selectedLocations.isEmpty() -> "No location selected. The banner will not show to anyone."
-                            selectedLocations.size >= locationOptions.size -> "Showing in all ${locationOptions.size} locations."
-                            else -> "Showing in ${selectedLocations.size} of ${locationOptions.size} locations."
+                        text = if (selectedLocations.isEmpty()) {
+                            "No area selected. The banner will not show to anyone."
+                        } else {
+                            "Showing in ${selectedLocations.size} area(s). Guests (not logged in) see every banner."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (selectedLocations.isEmpty()) MaterialTheme.colorScheme.error else Color.Gray

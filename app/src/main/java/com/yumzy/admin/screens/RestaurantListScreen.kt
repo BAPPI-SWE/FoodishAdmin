@@ -25,7 +25,13 @@ import androidx.navigation.NavController
 import coil.compose.AsyncImage
 import com.google.firebase.firestore.ktx.firestore
 import com.google.firebase.ktx.Firebase
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.yumzy.admin.data.LocationRepository
 import com.yumzy.admin.data.MiniRestaurant
+import com.yumzy.admin.data.RestaurantsScreenCache
+import com.yumzy.admin.data.districts
+import com.yumzy.admin.data.districtsOf
 import com.yumzy.admin.navigation.Screen
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
@@ -33,13 +39,18 @@ import kotlinx.coroutines.tasks.await
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CategoryManagementScreen(navController: NavController) {
-    var miniRestaurants by remember { mutableStateOf<List<MiniRestaurant>>(emptyList()) }
-    var isLoading by remember { mutableStateOf(true) }
+    // Kept in a ViewModel: switching tabs or coming Back shows the list instantly
+    val cache: RestaurantsScreenCache = viewModel()
+    var miniRestaurants by cache::miniRestaurants
+    var locations by cache::locations
+    var isLoading by remember { mutableStateOf(!cache.loadedOnce) }
+    var isRefreshing by remember { mutableStateOf(false) }
+    var districtFilter by rememberSaveable { mutableStateOf<String?>(null) }
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
 
     fun refreshData() {
-        isLoading = true
+        isRefreshing = true
         coroutineScope.launch {
             try {
                 val db = Firebase.firestore
@@ -47,12 +58,20 @@ fun CategoryManagementScreen(navController: NavController) {
                 miniRestaurants = miniResResult.documents.mapNotNull {
                     it.toObject(MiniRestaurant::class.java)?.copy(id = it.id)
                 }.sortedBy { it.name }
+                locations = try { LocationRepository.loadAll() } catch (e: Exception) { locations }
             } catch (e: Exception) {
                 Toast.makeText(context, "Error fetching data: ${e.message}", Toast.LENGTH_LONG).show()
             } finally {
                 isLoading = false
+                isRefreshing = false
+                cache.loadedOnce = true
             }
         }
+    }
+
+    val districts = locations.districts()
+    val shownRestaurants = miniRestaurants.filter {
+        districtFilter == null || districtFilter in locations.districtsOf(it.availableLocations)
     }
 
     LaunchedEffect(Unit) {
@@ -66,7 +85,7 @@ fun CategoryManagementScreen(navController: NavController) {
                     Column {
                         Text("Mini Restaurants")
                         Text(
-                            "${miniRestaurants.size} shops",
+                            "${shownRestaurants.size} shops",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                         )
@@ -75,49 +94,59 @@ fun CategoryManagementScreen(navController: NavController) {
             )
         }
     ) { paddingValues ->
-        if (isLoading) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
+        Column(Modifier.padding(paddingValues)) {
+            if (isRefreshing && !isLoading) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
             }
-        } else if (miniRestaurants.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(paddingValues),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Icon(
-                        Icons.Default.Store,
-                        contentDescription = "No restaurants",
-                        modifier = Modifier.size(64.dp),
-                        tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.3f)
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    Text(
-                        "No mini restaurants found",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                    )
+            if (districts.size > 1) {
+                DistrictFilterRow(
+                    districts = districts,
+                    selected = districtFilter,
+                    onSelected = { districtFilter = it }
+                )
+            }
+            if (isLoading) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
                 }
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(paddingValues),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                items(miniRestaurants) { restaurant ->
-                    MiniRestaurantAnalyticsCard(
-                        restaurant = restaurant,
-                        onClick = {
-                            navController.navigate(
-                                Screen.RestaurantAnalytics.createRoute(restaurant.id, restaurant.name)
-                            )
-                        }
-                    )
+            } else if (shownRestaurants.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(
+                            Icons.Default.Store,
+                            contentDescription = "No restaurants",
+                            modifier = Modifier.size(64.dp),
+                            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.3f)
+                        )
+                        Spacer(Modifier.height(16.dp))
+                        Text(
+                            "No mini restaurants found",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    items(shownRestaurants, key = { it.id }) { restaurant ->
+                        MiniRestaurantAnalyticsCard(
+                            restaurant = restaurant,
+                            onClick = {
+                                navController.navigate(
+                                    Screen.RestaurantAnalytics.createRoute(restaurant.id, restaurant.name)
+                                )
+                            }
+                        )
+                    }
                 }
             }
         }

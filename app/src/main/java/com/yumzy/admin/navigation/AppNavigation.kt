@@ -28,6 +28,7 @@ sealed class Screen(val route: String) {
     object Store : Screen("store")
     object Analytics : Screen("analytics")
     object Offers : Screen("offers") // NEW: offer cards for the user app's home screen
+    object Locations : Screen("locations") // Districts, main locations and areas (opened from the Store tab)
 
     // UPDATED: Added startTimeMillis and endTimeMillis parameters
     object RiderDetails : Screen("rider_details/{riderId}/{riderName}/{dateMillis}/{startTimeMillis}/{endTimeMillis}") {
@@ -110,6 +111,7 @@ fun AppNavigation() {
             composable(Screen.Store.route) { StoreManagementScreen(navController = navController) }
             composable(Screen.Analytics.route) { AnalyticsScreen(navController = navController) }
             composable(Screen.Offers.route) { PromoCardsScreen() }
+            composable(Screen.Locations.route) { LocationsScreen(navController = navController) }
 
             // UPDATED: Added startTimeMillis and endTimeMillis arguments
             composable(

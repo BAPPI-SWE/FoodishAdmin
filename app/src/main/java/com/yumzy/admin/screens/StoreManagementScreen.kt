@@ -8,8 +8,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -18,6 +20,7 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.material3.MenuAnchorType
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -27,40 +30,64 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavController
 import coil.compose.AsyncImage
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.ktx.firestore
 import com.google.firebase.ktx.Firebase
-import com.yumzy.admin.components.MultiSelectDropdown
+import com.yumzy.admin.components.LocationPickerField
+import com.yumzy.admin.data.AdminLocation
 import com.yumzy.admin.data.GroupedCategory
+import com.yumzy.admin.data.LocationRepository
 import com.yumzy.admin.data.MainCategory
 import com.yumzy.admin.data.MiniRestaurant
+import com.yumzy.admin.data.StoreScreenCache
 import com.yumzy.admin.data.StoreSubCategory
+import com.yumzy.admin.data.districts
+import com.yumzy.admin.data.districtsOf
 import com.yumzy.admin.navigation.Screen
 import com.yumzy.admin.utils.ImageUploadHelper
 import com.yumzy.admin.utils.ImageUploadHelper.ImageType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 
-// Data class for locations
-data class LocationData(val subLocations: List<String> = emptyList())
+/** How the bulk location tool changes the lists. */
+enum class BulkLocationMode(val label: String) {
+    ADD("Add these areas"),
+    REMOVE("Remove these areas"),
+    REPLACE("Replace the whole list")
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StoreManagementScreen(navController: NavController) {
-    var groupedCategories by remember { mutableStateOf<List<GroupedCategory>>(emptyList()) }
-    var miniRestaurants by remember { mutableStateOf<List<MiniRestaurant>>(emptyList()) }
-    var mainCategories by remember { mutableStateOf<List<MainCategory>>(emptyList()) }
-    var allSubLocations by remember { mutableStateOf<List<String>>(emptyList()) }
+    // Data is kept in a ViewModel, so coming Back from a shop (or switching tabs)
+    // shows the list instantly instead of loading the whole page again.
+    val cache: StoreScreenCache = viewModel()
+    var groupedCategories by cache::groupedCategories
+    var miniRestaurants by cache::miniRestaurants
+    var mainCategories by cache::mainCategories
+    var locations by cache::locations
 
-    var isLoading by remember { mutableStateOf(true) }
-    var selectedTabIndex by remember { mutableIntStateOf(0) }
+    // Spinner only on the very first load. After that, refreshes happen quietly
+    // in the background (thin bar at the top) and the list never disappears.
+    var isFirstLoad by remember { mutableStateOf(!cache.loadedOnce) }
+    var isRefreshing by remember { mutableStateOf(false) }
+    var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
+    var districtFilter by rememberSaveable { mutableStateOf<String?>(null) }
     val tabs = listOf("Categories", "Shops")
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
+
+    // Shops whose open/close switch is being saved right now
+    var updatingShopIds by remember { mutableStateOf(setOf<String>()) }
 
     var showAddEditDialog by remember { mutableStateOf(false) }
     var restaurantToEdit by remember { mutableStateOf<MiniRestaurant?>(null) }
@@ -74,32 +101,37 @@ fun StoreManagementScreen(navController: NavController) {
     var itemToDelete by remember { mutableStateOf<Any?>(null) }
     var deleteType by remember { mutableStateOf("") } // "shop" or "category"
 
-    // For close-all confirmation
+    // Open / close many shops at once
     var showCloseAllConfirm by remember { mutableStateOf(false) }
 
-    // NEW: For bulk location assignment
+    // Bulk location assignment
     var showBulkLocationDialog by remember { mutableStateOf(false) }
     var isBulkUpdating by remember { mutableStateOf(false) }
 
+    val districts = locations.districts()
+    fun districtsOfShop(shop: MiniRestaurant) = locations.districtsOf(shop.availableLocations)
+
     fun refreshData() {
-        isLoading = true
         coroutineScope.launch {
+            isRefreshing = true
             try {
                 val db = Firebase.firestore
                 val mainCatsResult = db.collection("store_main_categories").get().await()
                 val subCatsResult = db.collection("store_sub_categories").get().await()
-                val locationsResult = db.collection("locations").get().await()
                 val miniResResult = db.collection("mini_restaurants").get().await()
+                locations = try {
+                    LocationRepository.loadAll()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    locations
+                }
 
                 mainCategories = mainCatsResult.documents.mapNotNull { it.toObject(MainCategory::class.java)?.copy(id = it.id) }
 
-                // UPDATED: Sorted by Priority
                 val subCategories = subCatsResult.documents.mapNotNull { it.toObject(StoreSubCategory::class.java)?.copy(id = it.id) }
                     .sortedBy { it.priority }
 
-                allSubLocations = locationsResult.documents.flatMap { it.toObject(LocationData::class.java)?.subLocations ?: emptyList() }.distinct()
-
-                // UPDATED: Sorted by Priority
                 miniRestaurants = miniResResult.documents.mapNotNull { it.toObject(MiniRestaurant::class.java)?.copy(id = it.id) }
                     .sortedBy { it.priority }
 
@@ -107,119 +139,206 @@ fun StoreManagementScreen(navController: NavController) {
                 groupedCategories = mainCategories.map { mainCat ->
                     GroupedCategory(mainCategory = mainCat, subCategories = subCategoriesMap[mainCat.id] ?: emptyList())
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Toast.makeText(context, "Error fetching data: ${e.message}", Toast.LENGTH_LONG).show()
             } finally {
-                isLoading = false
+                isRefreshing = false
+                isFirstLoad = false
+                cache.loadedOnce = true
             }
         }
     }
 
+    /** Change one shop in the list on screen, without reloading anything. */
+    fun updateShopLocally(id: String, transform: (MiniRestaurant) -> MiniRestaurant) {
+        miniRestaurants = miniRestaurants.map { if (it.id == id) transform(it) else it }
+    }
+
+    /** Open/close one shop. The switch flips instantly; it flips back only if saving fails. */
+    fun setShopOpen(shop: MiniRestaurant, isOpen: Boolean) {
+        val newStatus = if (isOpen) "yes" else "no"
+        val oldStatus = shop.open
+        updateShopLocally(shop.id) { it.copy(open = newStatus) }
+        updatingShopIds = updatingShopIds + shop.id
+        Firebase.firestore.collection("mini_restaurants").document(shop.id)
+            .update("open", newStatus)
+            .addOnSuccessListener {
+                updatingShopIds = updatingShopIds - shop.id
+            }
+            .addOnFailureListener { e ->
+                updatingShopIds = updatingShopIds - shop.id
+                updateShopLocally(shop.id) { it.copy(open = oldStatus) }
+                Toast.makeText(context, "Could not update ${shop.name}: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+    }
+
     fun deleteShop(restaurant: MiniRestaurant) {
+        // Remove from the screen right away; put it back if deleting fails.
+        val before = miniRestaurants
+        miniRestaurants = miniRestaurants.filter { it.id != restaurant.id }
         coroutineScope.launch {
             try {
-                // Delete image from storage
-                if (restaurant.imageUrl.isNotBlank()) {
-                    ImageUploadHelper.deleteImage(restaurant.imageUrl)
-                }
-
-                // Delete from Firestore
                 Firebase.firestore.collection("mini_restaurants").document(restaurant.id).delete().await()
 
                 // Also delete all items associated with this shop
                 val itemsSnapshot = Firebase.firestore.collection("store_items")
                     .whereEqualTo("miniRes", restaurant.id)
                     .get().await()
-
                 for (doc in itemsSnapshot.documents) {
                     val itemImageUrl = doc.getString("imageUrl")
                     if (!itemImageUrl.isNullOrBlank()) {
-                        ImageUploadHelper.deleteImage(itemImageUrl)
+                        try { ImageUploadHelper.deleteImage(itemImageUrl) } catch (_: Exception) { }
                     }
                     doc.reference.delete().await()
                 }
-
-                Toast.makeText(context, "Shop deleted successfully", Toast.LENGTH_SHORT).show()
-                refreshData()
+                if (restaurant.imageUrl.isNotBlank()) {
+                    try { ImageUploadHelper.deleteImage(restaurant.imageUrl) } catch (_: Exception) { }
+                }
+                Toast.makeText(context, "Shop deleted", Toast.LENGTH_SHORT).show()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Toast.makeText(context, "Error deleting shop: ${e.message}", Toast.LENGTH_SHORT).show()
+                miniRestaurants = before
+                Toast.makeText(context, "Error deleting shop: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
     }
 
-    // NEW: Set the same locations on ALL sub-categories and ALL shops at once
-    fun setLocationsForAll(locations: List<String>) {
+    /**
+     * Bulk location tool.
+     * shopDistrict = null -> all shops, otherwise only shops that already serve that district.
+     */
+    fun applyBulkLocations(
+        mode: BulkLocationMode,
+        areas: List<String>,
+        includeCategories: Boolean,
+        includeShops: Boolean,
+        shopDistrict: String?
+    ) {
         coroutineScope.launch {
             isBulkUpdating = true
             try {
                 val db = Firebase.firestore
+                val categories = if (includeCategories) groupedCategories.flatMap { it.subCategories } else emptyList()
+                val shops = if (!includeShops) emptyList() else miniRestaurants.filter {
+                    shopDistrict == null || shopDistrict in districtsOfShop(it)
+                }
 
-                // Collect every document reference that needs updating
-                val allSubCategoryRefs = groupedCategories
-                    .flatMap { it.subCategories }
-                    .map { db.collection("store_sub_categories").document(it.id) }
+                val value: Any = when (mode) {
+                    BulkLocationMode.ADD -> FieldValue.arrayUnion(*areas.toTypedArray())
+                    BulkLocationMode.REMOVE -> FieldValue.arrayRemove(*areas.toTypedArray())
+                    BulkLocationMode.REPLACE -> areas
+                }
+                val refs = categories.map { db.collection("store_sub_categories").document(it.id) } +
+                        shops.map { db.collection("mini_restaurants").document(it.id) }
 
-                val allShopRefs = miniRestaurants
-                    .map { db.collection("mini_restaurants").document(it.id) }
-
-                val allRefs = allSubCategoryRefs + allShopRefs
-
-                // Firestore batches are limited to 500 operations, so chunk them
-                allRefs.chunked(450).forEach { chunk ->
+                refs.chunked(400).forEach { chunk ->
                     val batch = db.batch()
-                    chunk.forEach { ref ->
-                        batch.update(ref, "availableLocations", locations)
-                    }
+                    chunk.forEach { ref -> batch.update(ref, "availableLocations", value) }
                     batch.commit().await()
+                }
+
+                // Same change on screen, no reload
+                fun newList(old: List<String>): List<String> = when (mode) {
+                    BulkLocationMode.ADD -> (old + areas).distinct()
+                    BulkLocationMode.REMOVE -> old - areas.toSet()
+                    BulkLocationMode.REPLACE -> areas
+                }
+                val catIds = categories.map { it.id }.toSet()
+                val shopIds = shops.map { it.id }.toSet()
+                groupedCategories = groupedCategories.map { g ->
+                    g.copy(subCategories = g.subCategories.map {
+                        if (it.id in catIds) it.copy(availableLocations = newList(it.availableLocations)) else it
+                    })
+                }
+                miniRestaurants = miniRestaurants.map {
+                    if (it.id in shopIds) it.copy(availableLocations = newList(it.availableLocations)) else it
                 }
 
                 Toast.makeText(
                     context,
-                    "Locations updated for ${allSubCategoryRefs.size} categories and ${allShopRefs.size} shops",
+                    "Updated ${categories.size} categories and ${shops.size} shops",
                     Toast.LENGTH_LONG
                 ).show()
-                refreshData()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Toast.makeText(context, "Error updating locations: ${e.message}", Toast.LENGTH_LONG).show()
+                refreshData()
             } finally {
                 isBulkUpdating = false
             }
         }
     }
 
-    fun closeAllRestaurants() {
+    /** Open or close many shops. district = null -> every shop. */
+    fun setManyShopsOpen(isOpen: Boolean, district: String?) {
+        val newStatus = if (isOpen) "yes" else "no"
+        val targets = miniRestaurants.filter { district == null || district in districtsOfShop(it) }
+        if (targets.isEmpty()) return
+        val before = miniRestaurants
+        val ids = targets.map { it.id }.toSet()
+        miniRestaurants = miniRestaurants.map { if (it.id in ids) it.copy(open = newStatus) else it }
         coroutineScope.launch {
             try {
                 val db = Firebase.firestore
-                val batch = db.batch()
-                miniRestaurants.forEach { restaurant ->
-                    val ref = db.collection("mini_restaurants").document(restaurant.id)
-                    batch.update(ref, "open", "no")
+                targets.chunked(400).forEach { chunk ->
+                    val batch = db.batch()
+                    chunk.forEach { batch.update(db.collection("mini_restaurants").document(it.id), "open", newStatus) }
+                    batch.commit().await()
                 }
-                batch.commit().await()
-                Toast.makeText(context, "All restaurants closed", Toast.LENGTH_SHORT).show()
-                refreshData()
+                val where = district?.let { " in $it" } ?: ""
+                Toast.makeText(
+                    context,
+                    "${targets.size} shops$where ${if (isOpen) "opened" else "closed"}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                Toast.makeText(context, "Error closing restaurants: ${e.message}", Toast.LENGTH_LONG).show()
+                miniRestaurants = before
+                Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
     }
-
 
     LaunchedEffect(Unit) {
         refreshData()
     }
 
+    // Lists after the district filter
+    val filteredShops = miniRestaurants.filter { districtFilter == null || districtFilter in districtsOfShop(it) }
+    val filteredGroups = if (districtFilter == null) groupedCategories else groupedCategories.map { g ->
+        g.copy(subCategories = g.subCategories.filter { districtFilter in locations.districtsOf(it.availableLocations) })
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Yumzy Store Management") },
+                title = {
+                    Column {
+                        Text("Store Management")
+                        Text(
+                            if (selectedTabIndex == 1) {
+                                val open = filteredShops.count { !it.open.equals("no", true) }
+                                "$open open · ${filteredShops.size - open} closed"
+                            } else {
+                                "${filteredGroups.sumOf { it.subCategories.size }} categories"
+                            },
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                },
                 actions = {
-                    // NEW: Bulk location assignment button (visible on both tabs)
+                    IconButton(onClick = { navController.navigate(Screen.Locations.route) }) {
+                        Icon(Icons.Default.Map, contentDescription = "Manage Locations")
+                    }
                     IconButton(onClick = { showBulkLocationDialog = true }) {
                         Icon(
                             Icons.Default.EditLocationAlt,
-                            contentDescription = "Set Locations For All",
+                            contentDescription = "Set Locations For Many",
                             tint = MaterialTheme.colorScheme.primary
                         )
                     }
@@ -227,7 +346,7 @@ fun StoreManagementScreen(navController: NavController) {
                         IconButton(onClick = { showCloseAllConfirm = true }) {
                             Icon(
                                 Icons.Default.DoNotDisturb,
-                                contentDescription = "Close All Restaurants",
+                                contentDescription = "Open / Close Many Shops",
                                 tint = MaterialTheme.colorScheme.error
                             )
                         }
@@ -237,21 +356,17 @@ fun StoreManagementScreen(navController: NavController) {
         },
         floatingActionButton = {
             when (selectedTabIndex) {
-                0 -> { // Categories tab
-                    FloatingActionButton(onClick = {
-                        categoryToEdit = null
-                        showAddCategoryDialog = true
-                    }) {
-                        Icon(Icons.Default.Add, contentDescription = "Add Sub-Category")
-                    }
+                0 -> FloatingActionButton(onClick = {
+                    categoryToEdit = null
+                    showAddCategoryDialog = true
+                }) {
+                    Icon(Icons.Default.Add, contentDescription = "Add Sub-Category")
                 }
-                1 -> { // Shops tab
-                    FloatingActionButton(onClick = {
-                        restaurantToEdit = null
-                        showAddEditDialog = true
-                    }) {
-                        Icon(Icons.Default.Add, contentDescription = "Add Mini-Restaurant")
-                    }
+                1 -> FloatingActionButton(onClick = {
+                    restaurantToEdit = null
+                    showAddEditDialog = true
+                }) {
+                    Icon(Icons.Default.Add, contentDescription = "Add Mini-Restaurant")
                 }
             }
         }
@@ -266,12 +381,29 @@ fun StoreManagementScreen(navController: NavController) {
                     )
                 }
             }
-            if (isLoading) {
+
+            // Thin bar while saving / refreshing in the background (page stays visible)
+            if (isRefreshing && !isFirstLoad || isBulkUpdating) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            } else {
+                Spacer(Modifier.height(4.dp))
+            }
+
+            if (districts.size > 1) {
+                DistrictFilterRow(
+                    districts = districts,
+                    selected = districtFilter,
+                    onSelected = { districtFilter = it }
+                )
+            }
+
+            if (isFirstLoad) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             } else {
                 when (selectedTabIndex) {
                     0 -> CategoriesManagementContent(
-                        groupedCategories = groupedCategories,
+                        groupedCategories = filteredGroups,
+                        locations = locations,
                         onCategoryClick = { categoryToEdit = it },
                         onDeleteClick = { category ->
                             itemToDelete = category
@@ -280,7 +412,9 @@ fun StoreManagementScreen(navController: NavController) {
                         }
                     )
                     1 -> ShopsContent(
-                        miniRestaurants = miniRestaurants,
+                        miniRestaurants = filteredShops,
+                        locations = locations,
+                        updatingShopIds = updatingShopIds,
                         onCardClick = { miniRes ->
                             navController.navigate(Screen.MiniResSubCategories.createRoute(miniRes.id, miniRes.name, miniRes.parentCategory))
                         },
@@ -293,53 +427,36 @@ fun StoreManagementScreen(navController: NavController) {
                             deleteType = "shop"
                             showDeleteConfirm = true
                         },
-                        onStatusChange = { miniRes, isOpen ->
-                            val newStatus = if (isOpen) "yes" else "no"
-                            Firebase.firestore.collection("mini_restaurants").document(miniRes.id)
-                                .update("open", newStatus)
-                                .addOnSuccessListener { refreshData() }
-                        }
+                        onStatusChange = { miniRes, isOpen -> setShopOpen(miniRes, isOpen) }
                     )
                 }
             }
         }
 
-        // NEW: Bulk Location Dialog
         if (showBulkLocationDialog) {
             BulkLocationDialog(
-                allLocations = allSubLocations,
+                locations = locations,
                 totalCategories = groupedCategories.sumOf { it.subCategories.size },
-                totalShops = miniRestaurants.size,
+                shops = miniRestaurants,
+                initialDistrict = districtFilter,
                 isUpdating = isBulkUpdating,
                 onDismiss = { showBulkLocationDialog = false },
-                onApply = { locations ->
-                    setLocationsForAll(locations)
+                onApply = { mode, areas, includeCategories, includeShops, shopDistrict ->
+                    applyBulkLocations(mode, areas, includeCategories, includeShops, shopDistrict)
                     showBulkLocationDialog = false
                 }
             )
         }
 
-        // Close All Restaurants Confirmation Dialog
         if (showCloseAllConfirm) {
-            AlertDialog(
-                onDismissRequest = { showCloseAllConfirm = false },
-                title = { Text("Close All Restaurants?") },
-                text = { Text("This will immediately close all ${miniRestaurants.size} restaurants. Are you sure?") },
-                confirmButton = {
-                    Button(
-                        onClick = {
-                            closeAllRestaurants()
-                            showCloseAllConfirm = false
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                    ) {
-                        Text("Close All")
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showCloseAllConfirm = false }) {
-                        Text("Cancel")
-                    }
+            OpenCloseManyDialog(
+                districts = districts,
+                initialDistrict = districtFilter,
+                countFor = { d -> miniRestaurants.count { d == null || d in districtsOfShop(it) } },
+                onDismiss = { showCloseAllConfirm = false },
+                onConfirm = { isOpen, district ->
+                    showCloseAllConfirm = false
+                    setManyShopsOpen(isOpen, district)
                 }
             )
         }
@@ -368,7 +485,26 @@ fun StoreManagementScreen(navController: NavController) {
                             when (deleteType) {
                                 "shop" -> deleteShop(itemToDelete as MiniRestaurant)
                                 "category" -> {
-                                    // Category deletion is handled in EditCategoryDialog
+                                    val category = itemToDelete as StoreSubCategory
+                                    // Remove from screen now; restore if it fails
+                                    val before = groupedCategories
+                                    groupedCategories = groupedCategories.map { g ->
+                                        g.copy(subCategories = g.subCategories.filter { it.id != category.id })
+                                    }
+                                    coroutineScope.launch {
+                                        try {
+                                            Firebase.firestore.collection("store_sub_categories").document(category.id).delete().await()
+                                            category.imageUrl?.let {
+                                                try { ImageUploadHelper.deleteImage(it) } catch (_: Exception) { }
+                                            }
+                                            Toast.makeText(context, "Category Deleted", Toast.LENGTH_SHORT).show()
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            groupedCategories = before
+                                            Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
                                 }
                             }
                             showDeleteConfirm = false
@@ -391,30 +527,29 @@ fun StoreManagementScreen(navController: NavController) {
 
         // Shop Add/Edit Dialog
         if (showAddEditDialog) {
+            val editing = restaurantToEdit
             AddEditMiniRestaurantDialog(
-                restaurant = restaurantToEdit,
+                restaurant = editing,
                 mainCategories = mainCategories,
-                allLocations = allSubLocations,
+                locations = locations,
                 onDismiss = { showAddEditDialog = false },
-                onSave = { name: String, imageUri: Uri?, parentId: String, locations: List<String>, openStatus: Boolean, password: String, priority: Int, cuisine: String ->
+                onSave = { name: String, imageUri: Uri?, parentId: String, areas: List<String>, openStatus: Boolean, password: String, priority: Int, cuisine: String ->
                     coroutineScope.launch {
+                        isRefreshing = true
                         try {
-                            // Show loading
-                            Toast.makeText(context, "Uploading image...", Toast.LENGTH_SHORT).show()
-
-                            // Upload image to Firebase Storage with resizing
+                            if (imageUri != null) {
+                                Toast.makeText(context, "Uploading image...", Toast.LENGTH_SHORT).show()
+                            }
                             val imageUrl: String = if (imageUri != null) {
-                                if (restaurantToEdit != null) {
-                                    // Replace existing image
+                                if (editing != null) {
                                     ImageUploadHelper.replaceImage(
                                         context = context,
-                                        oldImageUrl = restaurantToEdit?.imageUrl,
+                                        oldImageUrl = editing.imageUrl,
                                         newImageUri = imageUri,
                                         folder = "mini_restaurants",
                                         imageType = ImageType.RESTAURANT
                                     )
                                 } else {
-                                    // Upload new image
                                     ImageUploadHelper.uploadImage(
                                         context = context,
                                         uri = imageUri,
@@ -423,31 +558,43 @@ fun StoreManagementScreen(navController: NavController) {
                                     )
                                 }
                             } else {
-                                restaurantToEdit?.imageUrl ?: ""
+                                editing?.imageUrl ?: ""
                             }
 
-                            val data = hashMapOf(
+                            val data = hashMapOf<String, Any>(
                                 "name" to name,
                                 "imageUrl" to imageUrl,
                                 "parentCategory" to parentId,
-                                "availableLocations" to locations,
+                                "availableLocations" to areas,
                                 "open" to if (openStatus) "yes" else "no",
-                                "password" to password, // Added Password
-                                "priority" to priority, // Added Priority
-                                "cuisine" to cuisine     // Added Cuisine (type of food)
+                                "password" to password,
+                                "priority" to priority,
+                                "cuisine" to cuisine
                             )
 
-                            val task = if (restaurantToEdit == null) {
-                                Firebase.firestore.collection("mini_restaurants").add(data)
+                            val updated = MiniRestaurant(
+                                name = name, imageUrl = imageUrl, open = if (openStatus) "yes" else "no",
+                                parentCategory = parentId, availableLocations = areas,
+                                password = password, priority = priority, cuisine = cuisine
+                            )
+                            if (editing == null) {
+                                val ref = Firebase.firestore.collection("mini_restaurants").add(data).await()
+                                miniRestaurants = (miniRestaurants + updated.copy(id = ref.id)).sortedBy { it.priority }
                             } else {
-                                Firebase.firestore.collection("mini_restaurants").document(restaurantToEdit!!.id).set(data)
+                                // merge = keep any other field (e.g. hiddenCharge, discounts) that this form does not show
+                                Firebase.firestore.collection("mini_restaurants").document(editing.id)
+                                    .set(data, SetOptions.merge()).await()
+                                miniRestaurants = miniRestaurants
+                                    .map { if (it.id == editing.id) updated.copy(id = editing.id) else it }
+                                    .sortedBy { it.priority }
                             }
-
-                            task.await()
                             Toast.makeText(context, "Shop Saved!", Toast.LENGTH_SHORT).show()
-                            refreshData()
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_LONG).show()
+                        } finally {
+                            isRefreshing = false
                         }
                     }
                     showAddEditDialog = false
@@ -459,43 +606,49 @@ fun StoreManagementScreen(navController: NavController) {
             )
         }
 
-        // Category Add/Edit Dialog
+        // Category Add Dialog
         if (showAddCategoryDialog) {
             EditCategoryDialog(
                 mainCategories = mainCategories,
-                allLocations = allSubLocations,
+                locations = locations,
                 onDismiss = { showAddCategoryDialog = false },
-                onSave = { name: String, imageUri: Uri?, parentId: String, locations: List<String>, priority: Int ->
+                onSave = { name: String, imageUri: Uri?, parentId: String, areas: List<String>, priority: Int ->
                     coroutineScope.launch {
                         try {
                             if (imageUri == null) {
                                 Toast.makeText(context, "Please select an image.", Toast.LENGTH_SHORT).show()
                                 return@launch
                             }
-
+                            isRefreshing = true
                             Toast.makeText(context, "Uploading image...", Toast.LENGTH_SHORT).show()
-
-                            // Upload image to Firebase Storage with resizing
                             val imageUrl: String = ImageUploadHelper.uploadImage(
                                 context = context,
                                 uri = imageUri,
                                 folder = "subcategories",
                                 imageType = ImageType.SUBCATEGORY
                             )
-
-                            val newCategory = hashMapOf(
+                            val newCategory = hashMapOf<String, Any>(
                                 "name" to name,
                                 "imageUrl" to imageUrl,
                                 "parentCategory" to parentId,
-                                "availableLocations" to locations,
-                                "priority" to priority // Added Priority
+                                "availableLocations" to areas,
+                                "priority" to priority
                             )
-
-                            Firebase.firestore.collection("store_sub_categories").add(newCategory).await()
+                            val ref = Firebase.firestore.collection("store_sub_categories").add(newCategory).await()
+                            val created = StoreSubCategory(
+                                id = ref.id, name = name, parentCategory = parentId,
+                                imageUrl = imageUrl, availableLocations = areas, priority = priority
+                            )
+                            groupedCategories = groupedCategories.map { g ->
+                                if (g.mainCategory.id == parentId) g.copy(subCategories = (g.subCategories + created).sortedBy { it.priority }) else g
+                            }
                             Toast.makeText(context, "Category Added", Toast.LENGTH_SHORT).show()
-                            refreshData()
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_LONG).show()
+                        } finally {
+                            isRefreshing = false
                         }
                     }
                     showAddCategoryDialog = false
@@ -503,19 +656,19 @@ fun StoreManagementScreen(navController: NavController) {
             )
         }
 
+        // Category Edit Dialog
         categoryToEdit?.let { category ->
             EditCategoryDialog(
                 mainCategories = mainCategories,
-                allLocations = allSubLocations,
+                locations = locations,
                 subCategory = category,
                 onDismiss = { categoryToEdit = null },
-                onSave = { name: String, imageUri: Uri?, parentId: String, locations: List<String>, priority: Int ->
+                onSave = { name: String, imageUri: Uri?, parentId: String, areas: List<String>, priority: Int ->
                     coroutineScope.launch {
+                        isRefreshing = true
                         try {
-                            Toast.makeText(context, "Uploading image...", Toast.LENGTH_SHORT).show()
-
-                            // Upload image to Firebase Storage (replace old one) with resizing
                             val imageUrl: String = if (imageUri != null) {
+                                Toast.makeText(context, "Uploading image...", Toast.LENGTH_SHORT).show()
                                 ImageUploadHelper.replaceImage(
                                     context = context,
                                     oldImageUrl = category.imageUrl ?: "",
@@ -531,30 +684,48 @@ fun StoreManagementScreen(navController: NavController) {
                                 "name" to name,
                                 "imageUrl" to imageUrl,
                                 "parentCategory" to parentId,
-                                "availableLocations" to locations,
-                                "priority" to priority // Added Priority
+                                "availableLocations" to areas,
+                                "priority" to priority
                             )
-
                             Firebase.firestore.collection("store_sub_categories").document(category.id)
                                 .update(updatedCategory).await()
+
+                            val updated = category.copy(
+                                name = name, imageUrl = imageUrl, parentCategory = parentId,
+                                availableLocations = areas, priority = priority
+                            )
+                            groupedCategories = groupedCategories.map { g ->
+                                val without = g.subCategories.filter { it.id != category.id }
+                                val list = if (g.mainCategory.id == parentId) without + updated else without
+                                g.copy(subCategories = list.sortedBy { it.priority })
+                            }
                             Toast.makeText(context, "Category Updated", Toast.LENGTH_SHORT).show()
-                            refreshData()
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_LONG).show()
+                        } finally {
+                            isRefreshing = false
                         }
                     }
                     categoryToEdit = null
                 },
                 onDelete = {
+                    val before = groupedCategories
+                    groupedCategories = groupedCategories.map { g ->
+                        g.copy(subCategories = g.subCategories.filter { it.id != category.id })
+                    }
                     coroutineScope.launch {
                         try {
-                            // Delete image from storage
-                            category.imageUrl?.let { ImageUploadHelper.deleteImage(it) }
-                            // Delete from Firestore
                             Firebase.firestore.collection("store_sub_categories").document(category.id).delete().await()
+                            category.imageUrl?.let {
+                                try { ImageUploadHelper.deleteImage(it) } catch (_: Exception) { }
+                            }
                             Toast.makeText(context, "Category Deleted", Toast.LENGTH_SHORT).show()
-                            refreshData()
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
+                            groupedCategories = before
                             Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
                         }
                     }
@@ -565,9 +736,96 @@ fun StoreManagementScreen(navController: NavController) {
     }
 }
 
+/** "All | Dhaka | Faridpur" chips. Used on the Store screen. */
+@Composable
+fun DistrictFilterRow(
+    districts: List<String>,
+    selected: String?,
+    onSelected: (String?) -> Unit
+) {
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            FilterChip(
+                selected = selected == null,
+                onClick = { onSelected(null) },
+                label = { Text("All districts") }
+            )
+        }
+        items(districts) { d ->
+            FilterChip(
+                selected = selected == d,
+                onClick = { onSelected(if (selected == d) null else d) },
+                label = { Text(d) },
+                leadingIcon = if (selected == d) {
+                    { Icon(Icons.Default.Place, contentDescription = null, modifier = Modifier.size(16.dp)) }
+                } else null
+            )
+        }
+    }
+}
+
+/** Open or close all shops, or only the shops of one district. */
+@Composable
+fun OpenCloseManyDialog(
+    districts: List<String>,
+    initialDistrict: String?,
+    countFor: (String?) -> Int,
+    onDismiss: () -> Unit,
+    onConfirm: (isOpen: Boolean, district: String?) -> Unit
+) {
+    var isOpen by remember { mutableStateOf(false) }
+    var district by remember { mutableStateOf(initialDistrict) }
+    val options: List<String?> = listOf<String?>(null) + districts
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isOpen) "Open shops" else "Close shops") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = !isOpen, onClick = { isOpen = false }, label = { Text("Close") })
+                    FilterChip(selected = isOpen, onClick = { isOpen = true }, label = { Text("Open") })
+                }
+                Spacer(Modifier.height(4.dp))
+                Text("Which shops?", style = MaterialTheme.typography.labelLarge)
+                options.forEach { d ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .selectable(selected = district == d, onClick = { district = d }),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(selected = district == d, onClick = { district = d })
+                        Text(if (d == null) "All shops (${countFor(null)})" else "Only $d shops (${countFor(d)})")
+                    }
+                }
+                Text(
+                    "A shop belongs to a district when at least one of its areas is in that district.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(isOpen, district) },
+                enabled = countFor(district) > 0,
+                colors = if (isOpen) ButtonDefaults.buttonColors() else ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+            ) {
+                Text(if (isOpen) "Open ${countFor(district)}" else "Close ${countFor(district)}")
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
 @Composable
 fun CategoriesManagementContent(
     groupedCategories: List<GroupedCategory>,
+    locations: List<AdminLocation>,
     onCategoryClick: (StoreSubCategory) -> Unit,
     onDeleteClick: (StoreSubCategory) -> Unit
 ) {
@@ -576,7 +834,7 @@ fun CategoriesManagementContent(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        items(groupedCategories) { group ->
+        items(groupedCategories.filter { it.subCategories.isNotEmpty() }, key = { it.mainCategory.id }) { group ->
             Text(
                 text = group.mainCategory.name,
                 style = MaterialTheme.typography.headlineSmall,
@@ -624,7 +882,7 @@ fun CategoriesManagementContent(
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = "${subCat.availableLocations.size} locations",
+                                text = locationBadge(locations, subCat.availableLocations),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(end = 12.dp)
@@ -651,6 +909,8 @@ fun CategoriesManagementContent(
 @Composable
 fun ShopsContent(
     miniRestaurants: List<MiniRestaurant>,
+    locations: List<AdminLocation>,
+    updatingShopIds: Set<String>,
     onCardClick: (MiniRestaurant) -> Unit,
     onEditClick: (MiniRestaurant) -> Unit,
     onDeleteClick: (MiniRestaurant) -> Unit,
@@ -661,9 +921,21 @@ fun ShopsContent(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        items(miniRestaurants) { restaurant ->
+        if (miniRestaurants.isEmpty()) {
+            item {
+                Text(
+                    "No shops here.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(24.dp)
+                )
+            }
+        }
+        // key = shop id, so only the changed card redraws when a switch is flipped
+        items(miniRestaurants, key = { it.id }) { restaurant ->
             MiniRestaurantAdminCard(
                 restaurant = restaurant,
+                subtitle = locationBadge(locations, restaurant.availableLocations),
+                isUpdating = restaurant.id in updatingShopIds,
                 onClick = { onCardClick(restaurant) },
                 onStatusChange = { isOpen -> onStatusChange(restaurant, isOpen) },
                 onEditClick = { onEditClick(restaurant) },
@@ -677,6 +949,8 @@ fun ShopsContent(
 @Composable
 fun MiniRestaurantAdminCard(
     restaurant: MiniRestaurant,
+    subtitle: String = "",
+    isUpdating: Boolean = false,
     onClick: () -> Unit,
     onStatusChange: (Boolean) -> Unit,
     onEditClick: () -> Unit,
@@ -733,6 +1007,14 @@ fun MiniRestaurantAdminCard(
                         }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (isUpdating) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White
+                            )
+                            Spacer(Modifier.width(6.dp))
+                        }
                         Text(if (isClosed) "Closed" else "Open", color = Color.White, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.width(8.dp))
                         Switch(
@@ -754,9 +1036,12 @@ fun MiniRestaurantAdminCard(
                         fontSize = 22.sp
                     )
                     Text(
-                        text = "Priority: ${restaurant.priority}",
+                        text = if (subtitle.isBlank()) "Priority: ${restaurant.priority}"
+                        else "Priority: ${restaurant.priority} · $subtitle",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = Color.White.copy(alpha = 0.8f)
+                        color = Color.White.copy(alpha = 0.8f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -769,7 +1054,7 @@ fun MiniRestaurantAdminCard(
 fun AddEditMiniRestaurantDialog(
     restaurant: MiniRestaurant?,
     mainCategories: List<MainCategory>,
-    allLocations: List<String>,
+    locations: List<AdminLocation>,
     onDismiss: () -> Unit,
     onSave: (String, Uri?, String, List<String>, Boolean, String, Int, String) -> Unit,
     onDelete: ((MiniRestaurant) -> Unit)? = null
@@ -791,6 +1076,7 @@ fun AddEditMiniRestaurantDialog(
     var expanded by remember { mutableStateOf(false) }
     var selectedParent by remember { mutableStateOf(mainCategories.find { it.id == restaurant?.parentCategory }) }
     var selectedLocations by remember { mutableStateOf(restaurant?.availableLocations ?: emptyList()) }
+    var triedSave by remember { mutableStateOf(false) }
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -803,7 +1089,7 @@ fun AddEditMiniRestaurantDialog(
             Column(modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(if (restaurant == null) "Add Shop" else "Edit Shop", style = MaterialTheme.typography.titleLarge)
 
-                TextField(value = name, onValueChange = { name = it }, label = { Text("Shop Name") })
+                TextField(value = name, onValueChange = { name = it }, label = { Text("Shop Name") }, isError = triedSave && name.isBlank())
 
                 // UPDATED: Password and Priority Fields
                 TextField(
@@ -925,11 +1211,12 @@ fun AddEditMiniRestaurantDialog(
                     }
                 }
 
-                MultiSelectDropdown(
-                    label = "Available Locations",
-                    options = allLocations,
-                    selectedOptions = selectedLocations,
-                    onSelectionChanged = { selectedLocations = it }
+                LocationPickerField(
+                    label = "Delivers to (areas) *",
+                    locations = locations,
+                    selected = selectedLocations,
+                    onSelectionChanged = { selectedLocations = it },
+                    isError = triedSave && selectedLocations.isEmpty()
                 )
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -978,6 +1265,7 @@ fun AddEditMiniRestaurantDialog(
                     Row {
                         TextButton(onClick = onDismiss) { Text("Cancel") }
                         Button(onClick = {
+                            triedSave = true
                             val parent = selectedParent
                             if (name.isBlank() || parent == null || selectedLocations.isEmpty()) {
                                 return@Button
@@ -999,7 +1287,7 @@ fun AddEditMiniRestaurantDialog(
 @Composable
 fun EditCategoryDialog(
     mainCategories: List<MainCategory>,
-    allLocations: List<String>,
+    locations: List<AdminLocation>,
     subCategory: StoreSubCategory? = null,
     onDismiss: () -> Unit,
     onSave: (String, Uri?, String, List<String>, Int) -> Unit,
@@ -1010,6 +1298,7 @@ fun EditCategoryDialog(
     var expanded by remember { mutableStateOf(false) }
     var selectedParent by remember { mutableStateOf(mainCategories.find { it.id == subCategory?.parentCategory }) }
     var selectedLocations by remember { mutableStateOf(subCategory?.availableLocations ?: emptyList()) }
+    var triedSave by remember { mutableStateOf(false) }
 
     // UPDATED: Priority State
     var priority by remember { mutableStateOf(subCategory?.priority?.toString() ?: "1") }
@@ -1025,7 +1314,7 @@ fun EditCategoryDialog(
             Column(modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(if (subCategory == null) "Add Sub-Category" else "Edit Sub-Category", style = MaterialTheme.typography.titleLarge)
 
-                TextField(value = name, onValueChange = { name = it }, label = { Text("Sub-Category Name") })
+                TextField(value = name, onValueChange = { name = it }, label = { Text("Sub-Category Name") }, isError = triedSave && name.isBlank())
 
                 // UPDATED: Priority Field
                 TextField(
@@ -1110,11 +1399,12 @@ fun EditCategoryDialog(
                     }
                 }
 
-                MultiSelectDropdown(
-                    label = "Available Locations",
-                    options = allLocations,
-                    selectedOptions = selectedLocations,
-                    onSelectionChanged = { selectedLocations = it }
+                LocationPickerField(
+                    label = "Show in areas *",
+                    locations = locations,
+                    selected = selectedLocations,
+                    onSelectionChanged = { selectedLocations = it },
+                    isError = triedSave && selectedLocations.isEmpty()
                 )
 
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1143,6 +1433,7 @@ fun EditCategoryDialog(
                     Spacer(modifier = Modifier.weight(1f))
                     TextButton(onClick = onDismiss) { Text("Cancel") }
                     Button(onClick = {
+                        triedSave = true
                         val currentParent = selectedParent
                         if(name.isBlank() || currentParent == null || selectedLocations.isEmpty()){
                             return@Button
@@ -1160,67 +1451,108 @@ fun EditCategoryDialog(
         }
     }
 }
-// NEW: Dialog for assigning locations to ALL sub-categories and shops at once
+
+/** "Dhaka · 8 areas" / "Dhaka + Faridpur · 12 areas" / "No areas" */
+fun locationBadge(locations: List<AdminLocation>, areas: List<String>): String {
+    if (areas.isEmpty()) return "No areas"
+    val districts = locations.districtsOf(areas)
+    val prefix = if (districts.isEmpty()) "" else districts.joinToString(" + ") + " · "
+    return "$prefix${areas.size} area${if (areas.size == 1) "" else "s"}"
+}
+
+/**
+ * Change the area list of many sub-categories and shops at once.
+ * Add / Remove keep every other area as it is (safe for two districts).
+ * Replace overwrites the whole list (the old behaviour).
+ */
 @Composable
 fun BulkLocationDialog(
-    allLocations: List<String>,
+    locations: List<AdminLocation>,
     totalCategories: Int,
-    totalShops: Int,
+    shops: List<MiniRestaurant>,
+    initialDistrict: String?,
     isUpdating: Boolean,
     onDismiss: () -> Unit,
-    onApply: (List<String>) -> Unit
+    onApply: (mode: BulkLocationMode, areas: List<String>, includeCategories: Boolean, includeShops: Boolean, shopDistrict: String?) -> Unit
 ) {
-    var selectedLocations by remember { mutableStateOf<List<String>>(emptyList()) }
+    var selectedAreas by remember { mutableStateOf<List<String>>(emptyList()) }
+    var mode by remember { mutableStateOf(BulkLocationMode.ADD) }
+    var includeCategories by remember { mutableStateOf(true) }
+    var includeShops by remember { mutableStateOf(true) }
+    var shopDistrict by remember { mutableStateOf(initialDistrict) }
     var showConfirm by remember { mutableStateOf(false) }
 
+    val districts = locations.districts()
+    val shopCount = shops.count { shopDistrict == null || shopDistrict in locations.districtsOf(it.availableLocations) }
+    val targetCategories = if (includeCategories) totalCategories else 0
+    val targetShops = if (includeShops) shopCount else 0
+
     Dialog(onDismissRequest = onDismiss) {
-        Card(modifier = Modifier.padding(16.dp)) {
+        Card(modifier = Modifier.padding(8.dp)) {
             Column(
                 modifier = Modifier
                     .padding(16.dp)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Text("Set Locations For All", style = MaterialTheme.typography.titleLarge)
-                Text(
-                    text = "This will replace the locations of all $totalCategories sub-categories and $totalShops shops.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Text("Set Locations For Many", style = MaterialTheme.typography.titleLarge)
 
-                MultiSelectDropdown(
-                    label = "Locations",
-                    options = allLocations,
-                    selectedOptions = selectedLocations,
-                    onSelectionChanged = { selectedLocations = it },
-                    showSelectAll = true
-                )
-
-                // Select All / Clear buttons
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = { selectedLocations = allLocations },
-                        modifier = Modifier.weight(1f)
+                Text("1. What to do", style = MaterialTheme.typography.labelLarge)
+                BulkLocationMode.entries.forEach { m ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .selectable(selected = mode == m, onClick = { mode = m }),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Default.DoneAll, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Select All")
+                        RadioButton(selected = mode == m, onClick = { mode = m })
+                        Text(m.label)
                     }
-                    OutlinedButton(
-                        onClick = { selectedLocations = emptyList() },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.Clear, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Clear")
+                }
+                if (mode == BulkLocationMode.REPLACE) {
+                    Text(
+                        "Careful: Replace removes every area that you do not select — including the other district's areas.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                Text("2. Areas", style = MaterialTheme.typography.labelLarge)
+                LocationPickerField(
+                    label = "Areas",
+                    locations = locations,
+                    selected = selectedAreas,
+                    onSelectionChanged = { selectedAreas = it }
+                )
+
+                Text("3. Apply to", style = MaterialTheme.typography.labelLarge)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = includeCategories, onCheckedChange = { includeCategories = it })
+                    Text("All $totalCategories store sub-categories")
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = includeShops, onCheckedChange = { includeShops = it })
+                    Text("Shops")
+                }
+                if (includeShops && districts.size > 1) {
+                    Column(Modifier.padding(start = 24.dp)) {
+                        (listOf<String?>(null) + districts).forEach { d ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .selectable(selected = shopDistrict == d, onClick = { shopDistrict = d }),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(selected = shopDistrict == d, onClick = { shopDistrict = d })
+                                val n = shops.count { d == null || d in locations.districtsOf(it.availableLocations) }
+                                Text(if (d == null) "All shops ($n)" else "Only $d shops ($n)")
+                            }
+                        }
                     }
                 }
 
                 Text(
-                    text = "${selectedLocations.size} of ${allLocations.size} locations selected",
+                    "Will change $targetCategories categories and $targetShops shops.",
                     style = MaterialTheme.typography.bodySmall,
                     color = Color.Gray
                 )
@@ -1232,40 +1564,38 @@ fun BulkLocationDialog(
                     TextButton(onClick = onDismiss, enabled = !isUpdating) { Text("Cancel") }
                     Button(
                         onClick = { showConfirm = true },
-                        enabled = selectedLocations.isNotEmpty() && !isUpdating
+                        enabled = selectedAreas.isNotEmpty() && !isUpdating && (targetCategories + targetShops) > 0
                     ) {
                         if (isUpdating) {
                             CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                             Spacer(Modifier.width(8.dp))
                         }
-                        Text("Apply To All")
+                        Text("Apply")
                     }
                 }
             }
         }
     }
 
-    // Confirmation before overwriting everything
     if (showConfirm) {
         AlertDialog(
             onDismissRequest = { showConfirm = false },
-            title = { Text("Apply To All?") },
+            title = { Text("Apply?") },
             text = {
-                Text(
-                    "This will OVERWRITE the location list of all $totalCategories sub-categories and $totalShops shops with the ${selectedLocations.size} selected location(s). This cannot be undone. Continue?"
-                )
+                val verb = when (mode) {
+                    BulkLocationMode.ADD -> "ADD ${selectedAreas.size} area(s) to"
+                    BulkLocationMode.REMOVE -> "REMOVE ${selectedAreas.size} area(s) from"
+                    BulkLocationMode.REPLACE -> "OVERWRITE the area list with ${selectedAreas.size} area(s) on"
+                }
+                Text("This will $verb $targetCategories categories and $targetShops shops. Continue?")
             },
             confirmButton = {
                 Button(onClick = {
                     showConfirm = false
-                    onApply(selectedLocations)
-                }) {
-                    Text("Yes, Apply")
-                }
+                    onApply(mode, selectedAreas, includeCategories, includeShops, shopDistrict)
+                }) { Text("Yes, Apply") }
             },
-            dismissButton = {
-                TextButton(onClick = { showConfirm = false }) { Text("Cancel") }
-            }
+            dismissButton = { TextButton(onClick = { showConfirm = false }) { Text("Cancel") } }
         )
     }
 }
