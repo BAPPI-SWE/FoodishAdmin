@@ -19,6 +19,12 @@ import androidx.navigation.NavController
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.ktx.firestore
 import com.google.firebase.ktx.Firebase
+import androidx.compose.runtime.saveable.rememberSaveable
+import com.yumzy.admin.data.AdminAccess
+import com.yumzy.admin.data.AdminLocation
+import com.yumzy.admin.data.DistrictScope
+import com.yumzy.admin.data.LocationRepository
+import com.yumzy.admin.data.areaToDistrict
 import com.yumzy.admin.navigation.Screen
 import kotlinx.coroutines.tasks.await
 import java.time.Instant
@@ -47,6 +53,7 @@ data class AnalyticsOrder(
     val riderId: String? = null,
     val restaurantId: String? = null,
     val orderStatus: String? = null,
+    val userSubLocation: String? = null,
     val createdAt: Timestamp = Timestamp.now()
 )
 
@@ -65,9 +72,25 @@ fun AnalyticsScreen(navController: NavController) {
     var isLoading by remember { mutableStateOf(false) }
     var selectedTabIndex by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(selectedDate, startTime, endTime) {
+    // Districts: a district admin only counts orders from their district.
+    // A super admin can pick one district with the chips (null = all).
+    var locations by remember { mutableStateOf<List<AdminLocation>>(emptyList()) }
+    var locationsLoaded by remember { mutableStateOf(false) }
+    var selectedDistrict by rememberSaveable { mutableStateOf<String?>(null) }
+    val session = AdminAccess.current
+    val scope = remember(session, locations) { DistrictScope(session, locations) }
+    LaunchedEffect(Unit) {
+        locations = try { LocationRepository.loadAll() } catch (e: Exception) { emptyList() }
+        locationsLoaded = true
+    }
+
+    LaunchedEffect(selectedDate, startTime, endTime, selectedDistrict, scope, locationsLoaded) {
+        // Wait for the locations (needed to know each order's district), so numbers never flash wrong
+        if (!locationsLoaded) return@LaunchedEffect
         isLoading = true
         val db = Firebase.firestore
+        val areaToDistrict = locations.areaToDistrict()
+        val isFiltered = !scope.isSuper || selectedDistrict != null
 
         val ridersMap = try {
             db.collection("riders").get().await().documents.associate { doc ->
@@ -77,12 +100,16 @@ fun AnalyticsScreen(navController: NavController) {
             emptyMap()
         }
 
-        val restaurantsMap = try {
-            db.collection("restaurants").get().await().documents.associate { doc ->
-                doc.id to (doc.getString("name") ?: "Unknown Restaurant")
-            }
+        val restaurantDocs = try {
+            db.collection("restaurants").get().await().documents
         } catch (e: Exception) {
-            emptyMap()
+            emptyList()
+        }
+        val restaurantsMap = restaurantDocs.associate { doc ->
+            doc.id to (doc.getString("name") ?: "Unknown Restaurant")
+        }
+        val restaurantAreas = restaurantDocs.associate { doc ->
+            doc.id to ((doc.get("deliveryLocations") as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList())
         }
 
         val zoneId = ZoneId.systemDefault()
@@ -106,6 +133,10 @@ fun AnalyticsScreen(navController: NavController) {
                 .whereLessThan("createdAt", endTimestamp)
                 .get().await()
                 .documents.mapNotNull { it.toObject(AnalyticsOrder::class.java) }
+                .filter { order ->
+                    val area = order.userSubLocation.orEmpty()
+                    scope.canSeeArea(area) && (selectedDistrict == null || areaToDistrict[area] == selectedDistrict)
+                }
         } catch (e: Exception) {
             emptyList()
         }
@@ -120,7 +151,10 @@ fun AnalyticsScreen(navController: NavController) {
                 acceptedCount = orders.count { it.orderStatus !in listOf("Pending", "Rejected", "Cancelled") },
                 deliveredCount = orders.count { it.orderStatus == "Delivered" }
             )
-        }.sortedByDescending { it.totalAssigned }
+        }
+            // Riders are not linked to a district, so a district view shows riders who had orders there
+            .filter { !isFiltered || it.totalAssigned > 0 }
+            .sortedByDescending { it.totalAssigned }
 
         totalAcceptedOrders = riderStats.sumOf { it.acceptedCount }
 
@@ -131,7 +165,12 @@ fun AnalyticsScreen(navController: NavController) {
                 restaurantName = restaurantName,
                 totalOrders = restaurantOrders[restaurantId]?.size ?: 0
             )
-        }.sortedByDescending { it.totalOrders }
+        }
+            .filter { stat ->
+                !isFiltered || stat.totalOrders > 0 ||
+                        scope.isVisible(restaurantAreas[stat.restaurantId].orEmpty(), selectedDistrict)
+            }
+            .sortedByDescending { it.totalOrders }
 
         isLoading = false
     }
@@ -171,8 +210,16 @@ fun AnalyticsScreen(navController: NavController) {
         Column(modifier = Modifier.padding(paddingValues)) {
             val formatter = DateTimeFormatter.ofPattern("dd MMMM, yyyy")
 
+            if (scope.myDistricts.size > 1) {
+                DistrictFilterRow(
+                    districts = scope.myDistricts,
+                    selected = selectedDistrict,
+                    onSelected = { selectedDistrict = it }
+                )
+            }
+
             Text(
-                "Showing stats for: ${selectedDate.format(formatter)}",
+                (if (scope.isSuper) "" else "${session.label} · ") + "Showing stats for: ${selectedDate.format(formatter)}",
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
             )

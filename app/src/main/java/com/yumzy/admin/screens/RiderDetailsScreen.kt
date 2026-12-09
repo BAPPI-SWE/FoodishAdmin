@@ -1,5 +1,8 @@
 package com.yumzy.admin.screens
 
+import com.yumzy.admin.data.AdminAccess
+import com.yumzy.admin.data.DistrictScope
+import com.yumzy.admin.data.LocationRepository
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -191,6 +194,13 @@ fun RiderDetailsScreen(
     val selectedDate = Instant.ofEpochMilli(dateMillis).atZone(ZoneId.systemDefault()).toLocalDate()
 
     LaunchedEffect(key1 = Unit) {
+        // A district admin only sees this rider's orders in their own district
+        val session = AdminAccess.current
+        val scope = if (session.isSuper) null else DistrictScope(
+            session,
+            try { LocationRepository.loadAll() } catch (e: Exception) { emptyList() }
+        )
+
         val zoneId = ZoneId.systemDefault()
         val startOfDay = selectedDate.atStartOfDay(zoneId).toInstant().toEpochMilli()
         val endOfDay = selectedDate.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli()
@@ -210,6 +220,9 @@ fun RiderDetailsScreen(
             .documents.mapNotNull { doc ->
                 val status = doc.getString("orderStatus") ?: ""
                 if (status in listOf("Pending", "Rejected", "Cancelled")) {
+                    return@mapNotNull null
+                }
+                if (scope != null && !scope.canSeeArea(doc.getString("userSubLocation") ?: "")) {
                     return@mapNotNull null
                 }
                 val itemsData = doc.get("items") as? List<Map<String, Any>> ?: emptyList()

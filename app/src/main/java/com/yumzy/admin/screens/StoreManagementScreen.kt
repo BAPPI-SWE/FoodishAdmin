@@ -42,7 +42,9 @@ import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.ktx.firestore
 import com.google.firebase.ktx.Firebase
 import com.yumzy.admin.components.LocationPickerField
+import com.yumzy.admin.data.AdminAccess
 import com.yumzy.admin.data.AdminLocation
+import com.yumzy.admin.data.DistrictScope
 import com.yumzy.admin.data.GroupedCategory
 import com.yumzy.admin.data.LocationRepository
 import com.yumzy.admin.data.MainCategory
@@ -108,8 +110,10 @@ fun StoreManagementScreen(navController: NavController) {
     var showBulkLocationDialog by remember { mutableStateOf(false) }
     var isBulkUpdating by remember { mutableStateOf(false) }
 
-    val districts = locations.districts()
-    fun districtsOfShop(shop: MiniRestaurant) = locations.districtsOf(shop.availableLocations)
+    // Who is signed in: a district admin only sees and changes their own district
+    val session = AdminAccess.current
+    val scope = remember(session, locations) { DistrictScope(session, locations) }
+    val districts = scope.myDistricts
 
     fun refreshData() {
         coroutineScope.launch {
@@ -207,6 +211,73 @@ fun StoreManagementScreen(navController: NavController) {
     }
 
     /**
+     * A district admin cannot delete a shop/category that another district also uses.
+     * Instead, only their own areas are removed from it (it disappears from their list).
+     */
+    fun removeFromMyDistrict(collection: String, id: String, areas: List<String>, onLocal: (List<String>) -> Unit, undo: () -> Unit) {
+        val remaining = scope.lockedAreas(areas)
+        onLocal(remaining)
+        Firebase.firestore.collection(collection).document(id)
+            .update("availableLocations", remaining)
+            .addOnSuccessListener {
+                Toast.makeText(context, "Removed from your district", Toast.LENGTH_SHORT).show()
+            }
+            .addOnFailureListener { e ->
+                undo()
+                Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+    }
+
+    fun deleteOrDetachShop(shop: MiniRestaurant) {
+        if (scope.isShared(shop.availableLocations)) {
+            val before = miniRestaurants
+            removeFromMyDistrict(
+                "mini_restaurants", shop.id, shop.availableLocations,
+                onLocal = { remaining -> updateShopLocally(shop.id) { it.copy(availableLocations = remaining) } },
+                undo = { miniRestaurants = before }
+            )
+        } else {
+            deleteShop(shop)
+        }
+    }
+
+    fun deleteOrDetachCategory(category: StoreSubCategory) {
+        val before = groupedCategories
+        if (scope.isShared(category.availableLocations)) {
+            removeFromMyDistrict(
+                "store_sub_categories", category.id, category.availableLocations,
+                onLocal = { remaining ->
+                    groupedCategories = groupedCategories.map { g ->
+                        g.copy(subCategories = g.subCategories.map {
+                            if (it.id == category.id) it.copy(availableLocations = remaining) else it
+                        })
+                    }
+                },
+                undo = { groupedCategories = before }
+            )
+            return
+        }
+        // Remove from screen now; restore if it fails
+        groupedCategories = groupedCategories.map { g ->
+            g.copy(subCategories = g.subCategories.filter { it.id != category.id })
+        }
+        coroutineScope.launch {
+            try {
+                Firebase.firestore.collection("store_sub_categories").document(category.id).delete().await()
+                category.imageUrl?.let {
+                    try { ImageUploadHelper.deleteImage(it) } catch (_: Exception) { }
+                }
+                Toast.makeText(context, "Category Deleted", Toast.LENGTH_SHORT).show()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                groupedCategories = before
+                Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /**
      * Bulk location tool.
      * shopDistrict = null -> all shops, otherwise only shops that already serve that district.
      */
@@ -221,31 +292,34 @@ fun StoreManagementScreen(navController: NavController) {
             isBulkUpdating = true
             try {
                 val db = Firebase.firestore
-                val categories = if (includeCategories) groupedCategories.flatMap { it.subCategories } else emptyList()
+                // Only what this admin can see (a district admin: only their district)
+                val categories = if (includeCategories) {
+                    groupedCategories.flatMap { it.subCategories }.filter { scope.isVisible(it.availableLocations, null) }
+                } else emptyList()
                 val shops = if (!includeShops) emptyList() else miniRestaurants.filter {
-                    shopDistrict == null || shopDistrict in districtsOfShop(it)
+                    scope.isVisible(it.availableLocations, shopDistrict)
                 }
 
-                val value: Any = when (mode) {
-                    BulkLocationMode.ADD -> FieldValue.arrayUnion(*areas.toTypedArray())
-                    BulkLocationMode.REMOVE -> FieldValue.arrayRemove(*areas.toTypedArray())
-                    BulkLocationMode.REPLACE -> areas
-                }
-                val refs = categories.map { db.collection("store_sub_categories").document(it.id) } +
-                        shops.map { db.collection("mini_restaurants").document(it.id) }
-
-                refs.chunked(400).forEach { chunk ->
-                    val batch = db.batch()
-                    chunk.forEach { ref -> batch.update(ref, "availableLocations", value) }
-                    batch.commit().await()
-                }
-
-                // Same change on screen, no reload
+                // New list for one document. Replace keeps other districts' areas for district admins.
                 fun newList(old: List<String>): List<String> = when (mode) {
                     BulkLocationMode.ADD -> (old + areas).distinct()
                     BulkLocationMode.REMOVE -> old - areas.toSet()
-                    BulkLocationMode.REPLACE -> areas
+                    BulkLocationMode.REPLACE -> scope.mergeSelection(old, areas)
                 }
+                fun valueFor(old: List<String>): Any = when (mode) {
+                    BulkLocationMode.ADD -> FieldValue.arrayUnion(*areas.toTypedArray())
+                    BulkLocationMode.REMOVE -> FieldValue.arrayRemove(*areas.toTypedArray())
+                    BulkLocationMode.REPLACE -> newList(old)
+                }
+                val writes = categories.map { db.collection("store_sub_categories").document(it.id) to valueFor(it.availableLocations) } +
+                        shops.map { db.collection("mini_restaurants").document(it.id) to valueFor(it.availableLocations) }
+
+                writes.chunked(400).forEach { chunk ->
+                    val batch = db.batch()
+                    chunk.forEach { (ref, value) -> batch.update(ref, "availableLocations", value) }
+                    batch.commit().await()
+                }
+
                 val catIds = categories.map { it.id }.toSet()
                 val shopIds = shops.map { it.id }.toSet()
                 groupedCategories = groupedCategories.map { g ->
@@ -276,7 +350,7 @@ fun StoreManagementScreen(navController: NavController) {
     /** Open or close many shops. district = null -> every shop. */
     fun setManyShopsOpen(isOpen: Boolean, district: String?) {
         val newStatus = if (isOpen) "yes" else "no"
-        val targets = miniRestaurants.filter { district == null || district in districtsOfShop(it) }
+        val targets = miniRestaurants.filter { scope.isVisible(it.availableLocations, district) }
         if (targets.isEmpty()) return
         val before = miniRestaurants
         val ids = targets.map { it.id }.toSet()
@@ -309,9 +383,9 @@ fun StoreManagementScreen(navController: NavController) {
     }
 
     // Lists after the district filter
-    val filteredShops = miniRestaurants.filter { districtFilter == null || districtFilter in districtsOfShop(it) }
-    val filteredGroups = if (districtFilter == null) groupedCategories else groupedCategories.map { g ->
-        g.copy(subCategories = g.subCategories.filter { districtFilter in locations.districtsOf(it.availableLocations) })
+    val filteredShops = miniRestaurants.filter { scope.isVisible(it.availableLocations, districtFilter) }
+    val filteredGroups = if (scope.isSuper && districtFilter == null) groupedCategories else groupedCategories.map { g ->
+        g.copy(subCategories = g.subCategories.filter { scope.isVisible(it.availableLocations, districtFilter) })
     }
 
     Scaffold(
@@ -321,7 +395,7 @@ fun StoreManagementScreen(navController: NavController) {
                     Column {
                         Text("Store Management")
                         Text(
-                            if (selectedTabIndex == 1) {
+                            (if (scope.isSuper) "" else "${session.label} · ") + if (selectedTabIndex == 1) {
                                 val open = filteredShops.count { !it.open.equals("no", true) }
                                 "$open open · ${filteredShops.size - open} closed"
                             } else {
@@ -332,6 +406,11 @@ fun StoreManagementScreen(navController: NavController) {
                     }
                 },
                 actions = {
+                    if (scope.isSuper) {
+                        IconButton(onClick = { navController.navigate(Screen.Admins.route) }) {
+                            Icon(Icons.Default.AdminPanelSettings, contentDescription = "Manage Admins")
+                        }
+                    }
                     IconButton(onClick = { navController.navigate(Screen.Locations.route) }) {
                         Icon(Icons.Default.Map, contentDescription = "Manage Locations")
                     }
@@ -435,9 +514,10 @@ fun StoreManagementScreen(navController: NavController) {
 
         if (showBulkLocationDialog) {
             BulkLocationDialog(
-                locations = locations,
-                totalCategories = groupedCategories.sumOf { it.subCategories.size },
-                shops = miniRestaurants,
+                locations = scope.myLocations,
+                totalCategories = groupedCategories.sumOf { g -> g.subCategories.count { scope.isVisible(it.availableLocations, null) } },
+                shops = miniRestaurants.filter { scope.isVisible(it.availableLocations, null) },
+                isSuper = scope.isSuper,
                 initialDistrict = districtFilter,
                 isUpdating = isBulkUpdating,
                 onDismiss = { showBulkLocationDialog = false },
@@ -450,9 +530,11 @@ fun StoreManagementScreen(navController: NavController) {
 
         if (showCloseAllConfirm) {
             OpenCloseManyDialog(
-                districts = districts,
+                // A district admin with one district only needs "All my shops"
+                districts = if (scope.isSuper || districts.size > 1) districts else emptyList(),
+                allLabel = if (scope.isSuper) "All shops" else "All my shops",
                 initialDistrict = districtFilter,
-                countFor = { d -> miniRestaurants.count { d == null || d in districtsOfShop(it) } },
+                countFor = { d -> miniRestaurants.count { scope.isVisible(it.availableLocations, d) } },
                 onDismiss = { showCloseAllConfirm = false },
                 onConfirm = { isOpen, district ->
                     showCloseAllConfirm = false
@@ -470,11 +552,19 @@ fun StoreManagementScreen(navController: NavController) {
                     when (deleteType) {
                         "shop" -> {
                             val shop = itemToDelete as? MiniRestaurant
-                            Text("Are you sure you want to delete '${shop?.name}'? This will also delete all items in this shop.")
+                            if (shop != null && scope.isShared(shop.availableLocations)) {
+                                Text("'${shop.name}' is also used in ${scope.otherDistricts(shop.availableLocations).joinToString()}. It will only be removed from your district, not deleted.")
+                            } else {
+                                Text("Are you sure you want to delete '${shop?.name}'? This will also delete all items in this shop.")
+                            }
                         }
                         "category" -> {
                             val category = itemToDelete as? StoreSubCategory
-                            Text("Are you sure you want to delete '${category?.name}' category?")
+                            if (category != null && scope.isShared(category.availableLocations)) {
+                                Text("'${category.name}' is also used in ${scope.otherDistricts(category.availableLocations).joinToString()}. It will only be removed from your district, not deleted.")
+                            } else {
+                                Text("Are you sure you want to delete '${category?.name}' category?")
+                            }
                         }
                         else -> Text("Are you sure you want to delete this item?")
                     }
@@ -483,29 +573,8 @@ fun StoreManagementScreen(navController: NavController) {
                     TextButton(
                         onClick = {
                             when (deleteType) {
-                                "shop" -> deleteShop(itemToDelete as MiniRestaurant)
-                                "category" -> {
-                                    val category = itemToDelete as StoreSubCategory
-                                    // Remove from screen now; restore if it fails
-                                    val before = groupedCategories
-                                    groupedCategories = groupedCategories.map { g ->
-                                        g.copy(subCategories = g.subCategories.filter { it.id != category.id })
-                                    }
-                                    coroutineScope.launch {
-                                        try {
-                                            Firebase.firestore.collection("store_sub_categories").document(category.id).delete().await()
-                                            category.imageUrl?.let {
-                                                try { ImageUploadHelper.deleteImage(it) } catch (_: Exception) { }
-                                            }
-                                            Toast.makeText(context, "Category Deleted", Toast.LENGTH_SHORT).show()
-                                        } catch (e: CancellationException) {
-                                            throw e
-                                        } catch (e: Exception) {
-                                            groupedCategories = before
-                                            Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                }
+                                "shop" -> deleteOrDetachShop(itemToDelete as MiniRestaurant)
+                                "category" -> deleteOrDetachCategory(itemToDelete as StoreSubCategory)
                             }
                             showDeleteConfirm = false
                             itemToDelete = null
@@ -529,11 +598,14 @@ fun StoreManagementScreen(navController: NavController) {
         if (showAddEditDialog) {
             val editing = restaurantToEdit
             AddEditMiniRestaurantDialog(
-                restaurant = editing,
+                // A district admin only sees and edits their own areas; the others are kept on save
+                restaurant = editing?.copy(availableLocations = scope.editableSelection(editing.availableLocations)),
                 mainCategories = mainCategories,
-                locations = locations,
+                locations = scope.myLocations,
+                note = editing?.let { scope.sharedNote(it.availableLocations) },
                 onDismiss = { showAddEditDialog = false },
-                onSave = { name: String, imageUri: Uri?, parentId: String, areas: List<String>, openStatus: Boolean, password: String, priority: Int, cuisine: String ->
+                onSave = { name: String, imageUri: Uri?, parentId: String, pickedAreas: List<String>, openStatus: Boolean, password: String, priority: Int, cuisine: String ->
+                    val areas = scope.mergeSelection(editing?.availableLocations.orEmpty(), pickedAreas)
                     coroutineScope.launch {
                         isRefreshing = true
                         try {
@@ -599,8 +671,8 @@ fun StoreManagementScreen(navController: NavController) {
                     }
                     showAddEditDialog = false
                 },
-                onDelete = { restaurant ->
-                    deleteShop(restaurant)
+                onDelete = { _ ->
+                    editing?.let { deleteOrDetachShop(it) }
                     showAddEditDialog = false
                 }
             )
@@ -610,7 +682,7 @@ fun StoreManagementScreen(navController: NavController) {
         if (showAddCategoryDialog) {
             EditCategoryDialog(
                 mainCategories = mainCategories,
-                locations = locations,
+                locations = scope.myLocations,
                 onDismiss = { showAddCategoryDialog = false },
                 onSave = { name: String, imageUri: Uri?, parentId: String, areas: List<String>, priority: Int ->
                     coroutineScope.launch {
@@ -660,10 +732,12 @@ fun StoreManagementScreen(navController: NavController) {
         categoryToEdit?.let { category ->
             EditCategoryDialog(
                 mainCategories = mainCategories,
-                locations = locations,
-                subCategory = category,
+                locations = scope.myLocations,
+                subCategory = category.copy(availableLocations = scope.editableSelection(category.availableLocations)),
+                note = scope.sharedNote(category.availableLocations),
                 onDismiss = { categoryToEdit = null },
-                onSave = { name: String, imageUri: Uri?, parentId: String, areas: List<String>, priority: Int ->
+                onSave = { name: String, imageUri: Uri?, parentId: String, pickedAreas: List<String>, priority: Int ->
+                    val areas = scope.mergeSelection(category.availableLocations, pickedAreas)
                     coroutineScope.launch {
                         isRefreshing = true
                         try {
@@ -711,24 +785,7 @@ fun StoreManagementScreen(navController: NavController) {
                     categoryToEdit = null
                 },
                 onDelete = {
-                    val before = groupedCategories
-                    groupedCategories = groupedCategories.map { g ->
-                        g.copy(subCategories = g.subCategories.filter { it.id != category.id })
-                    }
-                    coroutineScope.launch {
-                        try {
-                            Firebase.firestore.collection("store_sub_categories").document(category.id).delete().await()
-                            category.imageUrl?.let {
-                                try { ImageUploadHelper.deleteImage(it) } catch (_: Exception) { }
-                            }
-                            Toast.makeText(context, "Category Deleted", Toast.LENGTH_SHORT).show()
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            groupedCategories = before
-                            Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
-                        }
-                    }
+                    deleteOrDetachCategory(category)
                     categoryToEdit = null
                 }
             )
@@ -771,13 +828,14 @@ fun DistrictFilterRow(
 @Composable
 fun OpenCloseManyDialog(
     districts: List<String>,
+    allLabel: String = "All shops",
     initialDistrict: String?,
     countFor: (String?) -> Int,
     onDismiss: () -> Unit,
     onConfirm: (isOpen: Boolean, district: String?) -> Unit
 ) {
     var isOpen by remember { mutableStateOf(false) }
-    var district by remember { mutableStateOf(initialDistrict) }
+    var district by remember { mutableStateOf(initialDistrict?.takeIf { it in districts }) }
     val options: List<String?> = listOf<String?>(null) + districts
 
     AlertDialog(
@@ -799,7 +857,7 @@ fun OpenCloseManyDialog(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         RadioButton(selected = district == d, onClick = { district = d })
-                        Text(if (d == null) "All shops (${countFor(null)})" else "Only $d shops (${countFor(d)})")
+                        Text(if (d == null) "$allLabel (${countFor(null)})" else "Only $d shops (${countFor(d)})")
                     }
                 }
                 Text(
@@ -1055,6 +1113,7 @@ fun AddEditMiniRestaurantDialog(
     restaurant: MiniRestaurant?,
     mainCategories: List<MainCategory>,
     locations: List<AdminLocation>,
+    note: String? = null,
     onDismiss: () -> Unit,
     onSave: (String, Uri?, String, List<String>, Boolean, String, Int, String) -> Unit,
     onDelete: ((MiniRestaurant) -> Unit)? = null
@@ -1211,6 +1270,9 @@ fun AddEditMiniRestaurantDialog(
                     }
                 }
 
+                note?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = Color(0xFFB26A00))
+                }
                 LocationPickerField(
                     label = "Delivers to (areas) *",
                     locations = locations,
@@ -1289,6 +1351,7 @@ fun EditCategoryDialog(
     mainCategories: List<MainCategory>,
     locations: List<AdminLocation>,
     subCategory: StoreSubCategory? = null,
+    note: String? = null,
     onDismiss: () -> Unit,
     onSave: (String, Uri?, String, List<String>, Int) -> Unit,
     onDelete: (() -> Unit)? = null
@@ -1399,6 +1462,9 @@ fun EditCategoryDialog(
                     }
                 }
 
+                note?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = Color(0xFFB26A00))
+                }
                 LocationPickerField(
                     label = "Show in areas *",
                     locations = locations,
@@ -1470,6 +1536,7 @@ fun BulkLocationDialog(
     locations: List<AdminLocation>,
     totalCategories: Int,
     shops: List<MiniRestaurant>,
+    isSuper: Boolean = true,
     initialDistrict: String?,
     isUpdating: Boolean,
     onDismiss: () -> Unit,
@@ -1479,7 +1546,7 @@ fun BulkLocationDialog(
     var mode by remember { mutableStateOf(BulkLocationMode.ADD) }
     var includeCategories by remember { mutableStateOf(true) }
     var includeShops by remember { mutableStateOf(true) }
-    var shopDistrict by remember { mutableStateOf(initialDistrict) }
+    var shopDistrict by remember { mutableStateOf(initialDistrict?.takeIf { d -> locations.any { it.districtLabel == d } }) }
     var showConfirm by remember { mutableStateOf(false) }
 
     val districts = locations.districts()
@@ -1511,7 +1578,8 @@ fun BulkLocationDialog(
                 }
                 if (mode == BulkLocationMode.REPLACE) {
                     Text(
-                        "Careful: Replace removes every area that you do not select — including the other district's areas.",
+                        if (isSuper) "Careful: Replace removes every area that you do not select — including the other district's areas."
+                        else "Replace changes only your district's areas. Other districts' areas stay as they are.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
                     )
@@ -1545,7 +1613,7 @@ fun BulkLocationDialog(
                             ) {
                                 RadioButton(selected = shopDistrict == d, onClick = { shopDistrict = d })
                                 val n = shops.count { d == null || d in locations.districtsOf(it.availableLocations) }
-                                Text(if (d == null) "All shops ($n)" else "Only $d shops ($n)")
+                                Text(if (d == null) (if (isSuper) "All shops ($n)" else "All my shops ($n)") else "Only $d shops ($n)")
                             }
                         }
                     }

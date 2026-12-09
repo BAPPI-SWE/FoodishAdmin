@@ -76,10 +76,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.navigation.NavController
+import com.yumzy.admin.data.AdminAccess
 import com.yumzy.admin.data.AdminArea
+import com.yumzy.admin.data.DistrictScope
 import com.yumzy.admin.data.AdminLocation
 import com.yumzy.admin.data.LocationRepository
-import com.yumzy.admin.data.districts
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -123,8 +124,11 @@ fun LocationsScreen(navController: NavController) {
 
     LaunchedEffect(Unit) { load() }
 
-    val districts = locations.districts()
-    val shown = locations.filter { districtFilter == null || it.districtLabel == districtFilter }
+    // A district admin only sees and edits their own district's locations
+    val session = AdminAccess.current
+    val access = remember(session, locations) { DistrictScope(session, locations) }
+    val districts = access.myDistricts
+    val shown = access.myLocations.filter { districtFilter == null || it.districtLabel == districtFilter }
 
     Scaffold(
         topBar = {
@@ -133,7 +137,8 @@ fun LocationsScreen(navController: NavController) {
                     Column {
                         Text("Locations")
                         Text(
-                            "${districts.size} district(s) · ${locations.size} main locations · ${locations.sumOf { it.areas.size }} areas",
+                            (if (access.isSuper) "" else "${session.label} · ") +
+                                    "${access.myLocations.size} main locations · ${access.myLocations.sumOf { it.areas.size }} areas",
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
@@ -211,7 +216,7 @@ fun LocationsScreen(navController: NavController) {
                         }
                     }
 
-                    if (locations.any { it.district.isBlank() }) {
+                    if (access.isSuper && locations.any { it.district.isBlank() }) {
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -275,6 +280,8 @@ fun LocationsScreen(navController: NavController) {
         LocationEditorDialog(
             original = editorTarget,
             allLocations = locations,
+            // null = any district (super admin); otherwise only these
+            allowedDistricts = if (access.isSuper) null else session.districts,
             onDismiss = { showEditor = false },
             onSave = { updated, options ->
                 showEditor = false
@@ -486,11 +493,12 @@ private fun Double?.toField(default: Double): String = formatMoney(this ?: defau
 private fun LocationEditorDialog(
     original: AdminLocation?,
     allLocations: List<AdminLocation>,
+    allowedDistricts: List<String>? = null,
     onDismiss: () -> Unit,
     onSave: (AdminLocation, LocationSaveOptions) -> Unit
 ) {
-    val existingDistricts = remember(allLocations) {
-        allLocations.map { it.district }.filter { it.isNotBlank() }.distinct().sorted()
+    val existingDistricts = remember(allLocations, allowedDistricts) {
+        allowedDistricts ?: allLocations.map { it.district }.filter { it.isNotBlank() }.distinct().sorted()
     }
     var district by remember { mutableStateOf(original?.district ?: existingDistricts.singleOrNull().orEmpty()) }
     var districtMenu by remember { mutableStateOf(false) }
@@ -537,6 +545,9 @@ private fun LocationEditorDialog(
         val cleanDistrict = district.trim()
         val others = allLocations.filter { it.id != original?.id }
         if (cleanDistrict.isBlank()) return null.also { errorText = "District is required" }
+        if (allowedDistricts != null && cleanDistrict !in allowedDistricts) {
+            return null.also { errorText = "You can only manage: ${allowedDistricts.joinToString()}" }
+        }
         if (cleanName.isBlank()) return null.also { errorText = "Main location name is required" }
         if (others.any { it.name.equals(cleanName, ignoreCase = true) }) {
             return null.also { errorText = "\"$cleanName\" already exists. Main location names must be unique." }
@@ -613,7 +624,9 @@ private fun LocationEditorDialog(
                         ) {
                             OutlinedTextField(
                                 value = district,
-                                onValueChange = { district = it },
+                                // District admins pick from their own districts only (no typing)
+                                onValueChange = { if (allowedDistricts == null) district = it },
+                                readOnly = allowedDistricts != null,
                                 label = { Text("District *") },
                                 placeholder = { Text("e.g. Dhaka") },
                                 singleLine = true,
@@ -623,7 +636,10 @@ private fun LocationEditorDialog(
                                     }
                                 },
                                 modifier = Modifier
-                                    .menuAnchor(MenuAnchorType.PrimaryEditable)
+                                    .menuAnchor(
+                                        if (allowedDistricts == null) MenuAnchorType.PrimaryEditable
+                                        else MenuAnchorType.PrimaryNotEditable
+                                    )
                                     .fillMaxWidth()
                             )
                             ExposedDropdownMenu(

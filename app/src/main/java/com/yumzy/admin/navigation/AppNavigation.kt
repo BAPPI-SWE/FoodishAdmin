@@ -1,11 +1,25 @@
 package com.yumzy.admin.navigation
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import com.google.firebase.auth.ktx.auth
+import com.google.firebase.firestore.ktx.firestore
+import com.google.firebase.ktx.Firebase
+import com.yumzy.admin.data.AdminAccess
+import com.yumzy.admin.data.AdminSession
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.navigation.NavController
@@ -29,6 +43,7 @@ sealed class Screen(val route: String) {
     object Analytics : Screen("analytics")
     object Offers : Screen("offers") // NEW: offer cards for the user app's home screen
     object Locations : Screen("locations") // Districts, main locations and areas (opened from the Store tab)
+    object Admins : Screen("admins") // Super admins only: who can use the admin app, and which district
 
     // UPDATED: Added startTimeMillis and endTimeMillis parameters
     object RiderDetails : Screen("rider_details/{riderId}/{riderName}/{dateMillis}/{startTimeMillis}/{endTimeMillis}") {
@@ -72,8 +87,71 @@ sealed class Screen(val route: String) {
 
 data class BottomNavItem(val screen: Screen, val label: String, val icon: ImageVector)
 
+/**
+ * Checks who is signed in before showing the app.
+ * - Normally the role was already loaded at login (MainActivity).
+ * - If Android restarted the app in the background, it is loaded again here.
+ * - It also listens to this admin's document, so if a super admin changes
+ *   the role or removes the admin, the app follows right away.
+ */
 @Composable
 fun AppNavigation() {
+    val lookupEmail = remember {
+        AdminAccess.session?.email?.takeIf { it.isNotBlank() } ?: Firebase.auth.currentUser?.email
+    }
+    var gate by remember { mutableStateOf(if (AdminAccess.session != null) "ready" else "loading") }
+
+    DisposableEffect(lookupEmail) {
+        if (lookupEmail == null) {
+            gate = "denied"
+            return@DisposableEffect onDispose { }
+        }
+        val registration = Firebase.firestore.collection("admins")
+            .whereEqualTo("email", lookupEmail)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    if (AdminAccess.session == null) gate = "error"
+                    return@addSnapshotListener
+                }
+                val doc = snapshot?.documents?.firstOrNull()
+                if (doc == null) {
+                    AdminAccess.session = null
+                    gate = "denied"
+                } else {
+                    AdminAccess.session = AdminSession.fromDoc(doc)
+                    gate = "ready"
+                }
+            }
+        onDispose { registration.remove() }
+    }
+
+    val session = AdminAccess.session
+    when {
+        gate == "loading" -> GateMessage(null)
+        gate == "denied" || session == null && gate != "error" ->
+            GateMessage("Access denied. This account is not an admin any more.")
+        gate == "error" -> GateMessage("Could not check your admin access. Check the internet and reopen the app.")
+        session != null && !session.isSuper && session.districts.isEmpty() ->
+            GateMessage("Your admin account has no district yet.\nAsk a super admin to set your district in Admins.")
+        else -> MainAdminScaffold()
+    }
+}
+
+@Composable
+private fun GateMessage(text: String?) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        if (text == null) CircularProgressIndicator()
+        else Text(text, textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyLarge)
+    }
+}
+
+@Composable
+private fun MainAdminScaffold() {
     val navController = rememberNavController()
     val items = listOf(
         BottomNavItem(Screen.Orders, "Orders", Icons.Default.List),
@@ -112,6 +190,7 @@ fun AppNavigation() {
             composable(Screen.Analytics.route) { AnalyticsScreen(navController = navController) }
             composable(Screen.Offers.route) { PromoCardsScreen() }
             composable(Screen.Locations.route) { LocationsScreen(navController = navController) }
+            composable(Screen.Admins.route) { AdminsScreen(navController = navController) }
 
             // UPDATED: Added startTimeMillis and endTimeMillis arguments
             composable(

@@ -30,8 +30,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.yumzy.admin.data.LocationRepository
 import com.yumzy.admin.data.MiniRestaurant
 import com.yumzy.admin.data.RestaurantsScreenCache
-import com.yumzy.admin.data.districts
-import com.yumzy.admin.data.districtsOf
+import com.yumzy.admin.data.AdminAccess
+import com.yumzy.admin.data.DistrictScope
 import com.yumzy.admin.navigation.Screen
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
@@ -69,10 +69,11 @@ fun CategoryManagementScreen(navController: NavController) {
         }
     }
 
-    val districts = locations.districts()
-    val shownRestaurants = miniRestaurants.filter {
-        districtFilter == null || districtFilter in locations.districtsOf(it.availableLocations)
-    }
+    // A district admin only sees their district's shops
+    val session = AdminAccess.current
+    val scope = remember(session, locations) { DistrictScope(session, locations) }
+    val districts = scope.myDistricts
+    val shownRestaurants = miniRestaurants.filter { scope.isVisible(it.availableLocations, districtFilter) }
 
     LaunchedEffect(Unit) {
         refreshData()

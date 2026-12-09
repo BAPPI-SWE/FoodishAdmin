@@ -2,6 +2,7 @@ package com.yumzy.admin.screens
 
 import android.content.Intent
 import android.net.Uri
+import android.util.Log
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -37,18 +38,26 @@ import androidx.compose.ui.window.Dialog
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.ktx.firestore
 import com.google.firebase.ktx.Firebase
+import com.google.firebase.firestore.DocumentSnapshot
+import com.yumzy.admin.data.AdminAccess
 import com.yumzy.admin.data.AdminLocation
+import com.yumzy.admin.data.DistrictScope
 import com.yumzy.admin.data.LocationRepository
 import com.yumzy.admin.data.areaToDistrict
-import com.yumzy.admin.data.districts
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.tasks.await
 import java.text.SimpleDateFormat
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.ZoneOffset
 import java.util.*
 
 // Enhanced order data class with phone number
@@ -101,13 +110,19 @@ fun LiveOrdersScreen() {
     LaunchedEffect(Unit) {
         orderLocations = try { LocationRepository.loadAll() } catch (e: Exception) { emptyList() }
     }
-    val orderDistricts = orderLocations.districts()
     val areaDistrictMap = remember(orderLocations) { orderLocations.areaToDistrict() }
+
+    // Who is signed in: a district admin only sees orders from their district
+    val session = AdminAccess.current
+    val scope = remember(session, orderLocations) { DistrictScope(session, orderLocations) }
+    val orderDistricts = scope.myDistricts
     var showDateFilter by remember { mutableStateOf(false) }
 
     // Delete-by-date-range states
     var showDeleteDialog by remember { mutableStateOf(false) }
     var isDeleting by remember { mutableStateOf(false) }
+    var deletedSoFar by remember { mutableStateOf(0) }   // live progress shown in the dialog
+    var deleteJob by remember { mutableStateOf<Job?>(null) } // lets the admin stop a running delete
     val context = LocalContext.current
 
     // Date range filter
@@ -129,9 +144,16 @@ fun LiveOrdersScreen() {
         derivedStateOf { listState.firstVisibleItemIndex > 3 }
     }
 
-    // Real-time listener
-    LaunchedEffect(key1 = Unit) {
-        Firebase.firestore.collection("orders")
+    // Real-time listener.
+    // FIX: it was started with LaunchedEffect and never removed, so every visit to
+    // this tab added one more listener. During a big delete, every listener reloaded
+    // 500 orders after each batch, which made deleting extremely slow.
+    // Now it is removed when the screen closes, and paused while a delete runs.
+    DisposableEffect(isDeleting) {
+        if (isDeleting) {
+            return@DisposableEffect onDispose { }
+        }
+        val registration = Firebase.firestore.collection("orders")
             .orderBy("createdAt", Query.Direction.DESCENDING)
             .limit(500)
             .addSnapshotListener { snapshot, error ->
@@ -188,13 +210,15 @@ fun LiveOrdersScreen() {
                 }
                 isLoading = false
             }
+        onDispose { registration.remove() }
     }
 
     // Apply filters
-    val filteredOrders = remember(allOrders, selectedStatuses, selectedSubLocations, searchQuery, startDate, endDate, startTime, endTime, selectedDistrict, areaDistrictMap) {
+    val filteredOrders = remember(allOrders, selectedStatuses, selectedSubLocations, searchQuery, startDate, endDate, startTime, endTime, selectedDistrict, areaDistrictMap, scope) {
         allOrders.filter { order ->
-            // District filter
-            val districtMatch = selectedDistrict == null || areaDistrictMap[order.userSubLocation] == selectedDistrict
+            // District: what this admin may see, then the selected chip
+            val districtMatch = scope.canSeeArea(order.userSubLocation) &&
+                    (selectedDistrict == null || areaDistrictMap[order.userSubLocation] == selectedDistrict)
 
             // Status filter
             val statusMatch = selectedStatuses.isEmpty() || selectedStatuses.contains(order.orderStatus)
@@ -274,7 +298,7 @@ fun LiveOrdersScreen() {
                     Column {
                         Text("Live Order Feed")
                         Text(
-                            "${filteredOrders.size} orders",
+                            (if (scope.isSuper) "" else "${session.label} · ") + "${filteredOrders.size} orders",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                         )
@@ -528,7 +552,7 @@ fun LiveOrdersScreen() {
             allStatuses = allStatuses,
             selectedStatuses = selectedStatuses,
             onStatusesChanged = { selectedStatuses = it },
-            allSubLocations = allSubLocations.value,
+            allSubLocations = allSubLocations.value.filter { scope.canSeeArea(it) },
             selectedSubLocations = selectedSubLocations,
             onSubLocationsChanged = { selectedSubLocations = it },
             onDismiss = { showFilterDialog = false }
@@ -552,10 +576,12 @@ fun LiveOrdersScreen() {
     if (showDeleteDialog) {
         DeleteByDateRangeDialog(
             isDeleting = isDeleting,
+            deletedSoFar = deletedSoFar,
+            scopeNote = if (scope.isSuper) null else "Only orders from ${session.districts.joinToString(" + ")} will be deleted. Other districts' orders are not touched.",
             onDismiss = { if (!isDeleting) showDeleteDialog = false },
+            onStop = { deleteJob?.cancel() },
             onConfirmDelete = { delStart, delEnd ->
-                isDeleting = true
-                // Build timestamp bounds: start of delStart day .. end of delEnd day
+                // Build timestamp bounds: start of delStart day .. end of delEnd day (phone's time zone)
                 val zone = ZoneId.systemDefault()
                 val startInstant = delStart.atStartOfDay(zone).toInstant()
                 // plusDays(1) start-of-day gives an exclusive upper bound covering all of delEnd
@@ -564,46 +590,108 @@ fun LiveOrdersScreen() {
                 val startTs = Timestamp(Date.from(startInstant))
                 val endTs = Timestamp(Date.from(endInstantExclusive))
 
-                coroutineScope.launch {
+                deletedSoFar = 0
+                isDeleting = true // also pauses the live listener (see DisposableEffect above)
+
+                deleteJob = coroutineScope.launch {
+                    val db = Firebase.firestore
+                    var totalDeleted = 0
+                    // Which step is running, so an error message can say where it got stuck
+                    var step = "reading orders"
+                    var stepStartedAt = System.currentTimeMillis()
                     try {
-                        val db = Firebase.firestore
-                        var totalDeleted = 0
-                        // Page through matching docs and delete in batches (max 500 per batch)
+                        // Delete page by page. Each page is read again from the start of the
+                        // range, because the previous page no longer exists after it is deleted.
+                        // A district admin skips other districts' orders, so for them the next
+                        // page starts after the last order read (otherwise it would read the same
+                        // skipped orders forever).
+                        val onlyMyDistrict = !scope.isSuper
+                        var lastRead: DocumentSnapshot? = null
                         while (true) {
-                            val snapshot = db.collection("orders")
-                                .whereGreaterThanOrEqualTo("createdAt", startTs)
-                                .whereLessThan("createdAt", endTs)
-                                .orderBy("createdAt")
-                                .limit(400)
-                                .get()
-                                .await()
+                            // FIX: Source.SERVER. Before, an offline phone read orders from its
+                            // cache and queued the delete, and commit().await() then waited
+                            // for the server forever: the "loading and loading" with nothing deleted.
+                            // FIX: time limits, so a bad connection shows an error instead of hanging.
+                            step = "reading orders"
+                            stepStartedAt = System.currentTimeMillis()
+                            val snapshot = withTimeout(READ_TIMEOUT_MS) {
+                                var query = db.collection("orders")
+                                    .whereGreaterThanOrEqualTo("createdAt", startTs)
+                                    .whereLessThan("createdAt", endTs)
+                                    .orderBy("createdAt")
+                                val after = lastRead
+                                if (onlyMyDistrict && after != null) query = query.startAfter(after)
+                                query.limit(DELETE_PAGE_SIZE.toLong())
+                                    .get(Source.SERVER)
+                                    .await()
+                            }
 
+                            Log.d(
+                                "OrderDelete",
+                                "Read ${snapshot.size()} orders in ${System.currentTimeMillis() - stepStartedAt} ms"
+                            )
                             if (snapshot.isEmpty) break
+                            lastRead = snapshot.documents.last()
 
-                            val batch = db.batch()
-                            snapshot.documents.forEach { batch.delete(it.reference) }
-                            batch.commit().await()
+                            val toDelete = if (onlyMyDistrict) {
+                                snapshot.documents.filter { scope.canSeeArea(it.getString("userSubLocation") ?: "") }
+                            } else {
+                                snapshot.documents
+                            }
 
-                            totalDeleted += snapshot.size()
+                            if (toDelete.isNotEmpty()) {
+                                step = "deleting orders"
+                                stepStartedAt = System.currentTimeMillis()
+                                val batch = db.batch()
+                                toDelete.forEach { batch.delete(it.reference) }
+                                withTimeout(COMMIT_TIMEOUT_MS) { batch.commit().await() }
+                                Log.d(
+                                    "OrderDelete",
+                                    "Deleted ${toDelete.size} orders in ${System.currentTimeMillis() - stepStartedAt} ms"
+                                )
+                            }
+
+                            totalDeleted += toDelete.size
+                            deletedSoFar = totalDeleted
 
                             // Last page reached
-                            if (snapshot.size() < 400) break
+                            if (snapshot.size() < DELETE_PAGE_SIZE) break
                         }
 
                         Toast.makeText(
                             context,
-                            "Deleted $totalDeleted order(s)",
+                            if (totalDeleted == 0) "No orders found in this date range."
+                            else "Deleted $totalDeleted order(s).",
                             Toast.LENGTH_LONG
                         ).show()
-                    } catch (e: Exception) {
+                        showDeleteDialog = false
+                    } catch (e: TimeoutCancellationException) {
+                        val seconds = (System.currentTimeMillis() - stepStartedAt) / 1000
+                        Log.e("OrderDelete", "Timed out while $step after $seconds s", e)
                         Toast.makeText(
                             context,
-                            "Delete failed: ${e.message}",
+                            "Stopped: no answer from Firebase while $step ($seconds s). " +
+                                    "Deleted $totalDeleted order(s). Run it again to continue.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } catch (e: CancellationException) {
+                        // The admin pressed Stop (or left the screen)
+                        Toast.makeText(
+                            context,
+                            "Stopped. Deleted $totalDeleted order(s).",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        throw e
+                    } catch (e: Exception) {
+                        Log.e("OrderDelete", "Failed while $step", e)
+                        Toast.makeText(
+                            context,
+                            "Delete failed while $step after $totalDeleted order(s): ${e.message}",
                             Toast.LENGTH_LONG
                         ).show()
                     } finally {
-                        isDeleting = false
-                        showDeleteDialog = false
+                        isDeleting = false // resumes the live listener with fresh data
+                        deleteJob = null
                     }
                 }
             }
@@ -611,11 +699,22 @@ fun LiveOrdersScreen() {
     }
 }
 
+// Orders deleted per batch. Every order is downloaded in full before it can be
+// deleted, so a small batch keeps each step short on a mobile connection.
+private const val DELETE_PAGE_SIZE = 50
+
+// How long one step may take before the delete stops with a message
+private const val READ_TIMEOUT_MS = 90_000L
+private const val COMMIT_TIMEOUT_MS = 90_000L
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DeleteByDateRangeDialog(
     isDeleting: Boolean,
+    deletedSoFar: Int,
+    scopeNote: String? = null,
     onDismiss: () -> Unit,
+    onStop: () -> Unit,
     onConfirmDelete: (LocalDate, LocalDate) -> Unit
 ) {
     var delStartDate by remember { mutableStateOf<LocalDate?>(null) }
@@ -655,6 +754,10 @@ fun DeleteByDateRangeDialog(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
                 )
+                scopeNote?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(it, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                }
 
                 Spacer(Modifier.height(16.dp))
 
@@ -711,30 +814,43 @@ fun DeleteByDateRangeDialog(
 
                 Spacer(Modifier.height(16.dp))
 
+                // Live progress while deleting
+                if (isDeleting) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            if (deletedSoFar == 0) "Finding orders…" else "Deleted $deletedSoFar order(s) so far…",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (isDeleting) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(12.dp))
-                        Text("Deleting…", style = MaterialTheme.typography.bodyMedium)
-                        Spacer(Modifier.width(12.dp))
-                    }
-
-                    TextButton(onClick = onDismiss, enabled = !isDeleting) {
-                        Text("Cancel")
-                    }
-                    Spacer(Modifier.width(4.dp))
-                    Button(
-                        onClick = { onConfirmDelete(delStartDate!!, delEndDate!!) },
-                        enabled = canDelete,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.error
-                        )
-                    ) {
-                        Text("Delete")
+                        // Stops after the current batch. Already deleted orders stay deleted.
+                        TextButton(onClick = onStop) {
+                            Text("Stop")
+                        }
+                    } else {
+                        TextButton(onClick = onDismiss) {
+                            Text("Cancel")
+                        }
+                        Spacer(Modifier.width(4.dp))
+                        Button(
+                            onClick = { onConfirmDelete(delStartDate!!, delEndDate!!) },
+                            enabled = canDelete,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error
+                            )
+                        ) {
+                            Text("Delete")
+                        }
                     }
                 }
             }
@@ -742,15 +858,16 @@ fun DeleteByDateRangeDialog(
     }
 
     if (showStartPicker) {
+        // The date picker works in UTC, so convert with UTC (otherwise the day can shift by one)
         val datePickerState = rememberDatePickerState(
-            initialSelectedDateMillis = delStartDate?.atStartOfDay(ZoneId.systemDefault())?.toInstant()?.toEpochMilli()
+            initialSelectedDateMillis = delStartDate?.atStartOfDay(ZoneOffset.UTC)?.toInstant()?.toEpochMilli()
         )
         DatePickerDialog(
             onDismissRequest = { showStartPicker = false },
             confirmButton = {
                 TextButton(onClick = {
                     datePickerState.selectedDateMillis?.let {
-                        delStartDate = Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate()
+                        delStartDate = Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate()
                     }
                     showStartPicker = false
                 }) { Text("OK") }
@@ -765,14 +882,14 @@ fun DeleteByDateRangeDialog(
 
     if (showEndPicker) {
         val datePickerState = rememberDatePickerState(
-            initialSelectedDateMillis = delEndDate?.atStartOfDay(ZoneId.systemDefault())?.toInstant()?.toEpochMilli()
+            initialSelectedDateMillis = delEndDate?.atStartOfDay(ZoneOffset.UTC)?.toInstant()?.toEpochMilli()
         )
         DatePickerDialog(
             onDismissRequest = { showEndPicker = false },
             confirmButton = {
                 TextButton(onClick = {
                     datePickerState.selectedDateMillis?.let {
-                        delEndDate = Instant.ofEpochMilli(it).atZone(ZoneId.systemDefault()).toLocalDate()
+                        delEndDate = Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate()
                     }
                     showEndPicker = false
                 }) { Text("OK") }

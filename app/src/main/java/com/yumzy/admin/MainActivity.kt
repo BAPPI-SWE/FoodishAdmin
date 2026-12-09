@@ -28,6 +28,7 @@ import com.google.firebase.firestore.MemoryCacheSettings
 import com.google.firebase.firestore.ktx.firestore
 import com.google.firebase.ktx.Firebase
 import com.yumzy.admin.auth.GoogleAuthUiClient
+import com.yumzy.admin.data.AdminAccess
 import com.yumzy.admin.navigation.AppNavigation
 import com.yumzy.admin.screens.AuthScreen
 import com.yumzy.admin.ui.theme.YumzyAdminTheme
@@ -140,17 +141,19 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        Firebase.firestore.collection("admins").whereEqualTo("email", userEmail).get()
-            .addOnSuccessListener { documents ->
-                if (documents.isEmpty) {
+        // Loads the admin document and remembers the role (super / district) for every screen.
+        lifecycleScope.launch {
+            try {
+                val session = AdminAccess.load(userEmail)
+                if (session == null) {
                     navController.navigate("not_admin") { popUpTo("splash") { inclusive = true } }
                 } else {
                     navController.navigate("main_app") { popUpTo("splash") { inclusive = true } }
                 }
-            }
-            .addOnFailureListener {
+            } catch (e: Exception) {
                 Toast.makeText(applicationContext, "Error checking admin status.", Toast.LENGTH_SHORT).show()
                 navController.navigate("not_admin") { popUpTo("splash") { inclusive = true } }
             }
+        }
     }
 }
